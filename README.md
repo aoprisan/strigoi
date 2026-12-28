@@ -28,10 +28,10 @@ pub fn main() -> u8 {
 
 Run it twice: the second run prints the receipt without charging again.
 
-In `package.blood`, name the commit you want, then run `blood pkg lock`:
+Add this to `package.blood`, then run `blood pkg lock`:
 
 ```blood
-deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", rev: "FULL_COMMIT_SHA", path: "lib" }, caps: [.Fs] }]
+deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.1.0", path: "lib" }, caps: [.Fs] }]
 grants: [Grant { via: ["strigoi", "kv"], caps: [.Fs] }]
 ```
 
@@ -70,12 +70,7 @@ Tools for the person sorting it out:
 
 ## Traps
 
-**Catch a step's own errors with a `try` block.** The short form lets them through:
-
-```blood
-try { strigoi.step(mut l, "send", .Once) { => send()? }? } catch { Timeout => .. }   // works
-try strigoi.step(mut l, "send", .Once) { => send()? }                                // misses Timeout
-```
+**Catch a step's own errors with a `try` block.** `try { strigoi.step(..)? } catch { .. }` works. The compiler refuses the short form, `try strigoi.step(..)`, when the step's work has an error type of its own.
 
 **Branch only on recorded results.** Each life must reach the same steps in the same order. If you catch an error and run a fallback step, the next life may not hit that error, takes the other path and halts as `Diverged`. Return the outcome from the step as a value, then branch on it. Adding steps at the end is fine; renaming, inserting or removing recorded ones isn't.
 

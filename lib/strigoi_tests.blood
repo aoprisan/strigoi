@@ -167,13 +167,6 @@ test "runs and steps with similar names stay apart" {
     }
 }
 
-/// The trap: a closure's failure leaves `short_try` by the function's own `fails`, past the `try`.
-priv fn short_try() -> bool needs { std.sys.Fs } fails { Halt, Outage } {
-    let l = rise("/journal", "short")?
-    defer Life.rest(move l)?
-    (try step(mut l, "a", .Retry) { => if true { fail Outage.TimedOut }; 1u64 }).is_err()
-}
-
 priv fn block_try() -> bool needs { std.sys.Fs } fails { Halt } {
     let l = rise("/journal", "block")?
     defer Life.rest(move l)?
@@ -183,12 +176,8 @@ priv fn block_try() -> bool needs { std.sys.Fs } fails { Halt } {
     }
 }
 
-test "only the block form of try catches a failure from op" {
-    provide { std.sys.MemFs } {
-        assert block_try()?
-        let escaped = try { let _ = short_try()?; false } catch { Outage.TimedOut => true, _ => ? }
-        assert escaped
-    }
+test "a try block catches a failure from op" {
+    provide { std.sys.MemFs } { assert block_try()? }
 }
 
 test "a journal has one owner at a time" {
