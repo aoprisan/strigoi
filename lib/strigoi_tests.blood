@@ -162,7 +162,7 @@ test "runs and steps with similar names stay apart" {
     provide { std.sys.MemFs } {
         assert record("a", "bc", 1)? == 1
         assert record("ab", "c", 2)? == 2
-        assert record("a", "b", 3)? == 3
+        assert record("aa", "b", 3)? == 3
         assert record("a", "bc", 9)? == 1
     }
 }
@@ -197,5 +197,199 @@ test "a journal has one owner at a time" {
         defer Life.rest(move l)?
         let locked = try { Life.rest(rise("/journal", "other")?)?; false } catch { Halt.Store(e) => e == .Locked, _ => ? }
         assert locked
+    }
+}
+
+/// Walks the named steps in one life; each returns its own name.
+priv fn walk(names: [str]) needs { std.sys.Fs } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    for n in names { let _ = step(mut l, n, .Once) { => n.clone() }? }
+}
+
+priv fn settle(name: str, value: u64) needs { std.sys.Fs } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    l.settle(name, value)?
+}
+
+priv fn clear(name: str) needs { std.sys.Fs } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    l.clear(name)?
+}
+
+priv fn traces() -> Vec<Trace> needs { std.sys.Fs } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    l.steps()?
+}
+
+/// Leaves "send" started and unfinished, with one message sent.
+priv fn leave_in_doubt() needs { std.sys.Fs, World } fails { Halt } {
+    let _ = time_out(.Once) catch { Outage.TimedOut => 0, _ => ? }
+}
+
+test "settle gives an in-doubt step its result without running it" {
+    provide { std.sys.MemFs, World.Fake } {
+        leave_in_doubt()?
+        settle("send", 7)?
+        assert live(.Once)? == 7
+        assert World.sends() == 1
+        assert traces()? == [Trace { name: "send", at: 0, state: .Settled }]
+    }
+}
+
+test "settle can be corrected, but never replaces a step's own result" {
+    provide { std.sys.MemFs, World.Fake } {
+        leave_in_doubt()?
+        settle("send", 1)?
+        settle("send", 7)?
+        assert live(.Once)? == 7
+        assert (try settle("sned", 1)) == .Err(.Unknown("sned"))
+    }
+    provide { std.sys.MemFs, World.Fake } {
+        assert live(.Once)? == 7
+        assert (try settle("send", 1)) == .Err(.Finished("send"))
+        assert live(.Once)? == 7
+    }
+}
+
+test "clear lets an in-doubt step run again" {
+    provide { std.sys.MemFs, World.Fake } {
+        leave_in_doubt()?
+        assert (try clear("sned")) == .Err(.Unknown("sned"))
+        clear("send")?
+        assert traces()?.is_empty()
+        assert live(.Once)? == 7
+        assert World.sends() == 2
+    }
+}
+
+test "a cleared step takes its old place back" {
+    provide { std.sys.MemFs } {
+        walk(["a", "b", "c"])?
+        clear("b")?
+        walk(["a", "b", "c"])?
+        assert [t.name.clone() for t in traces()?] == ["a", "b", "c"]
+    }
+}
+
+test "steps are listed in the order they ran, for this run only" {
+    provide { std.sys.MemFs, World.Fake } {
+        assert record("other", "x", 1)? == 1
+        walk(["zeta", "alpha"])?
+        let l = rise("/journal", "run")?
+        defer Life.rest(move l)?
+        let _ = step(mut l, "zeta", .Once) { => "" }?
+        let _ = step(mut l, "alpha", .Once) { => "" }?
+        let failed = try { step(mut l, "mid", .Once) { => if true { fail Outage.TimedOut }; 1u64 }?; false } catch { Outage.TimedOut => true, _ => ? }
+        assert failed
+        assert l.steps()? == [
+            Trace { name: "zeta", at: 0, state: .Done },
+            Trace { name: "alpha", at: 1, state: .Done },
+            Trace { name: "mid", at: 2, state: .Started },
+        ]
+    }
+}
+
+test "steps that swap, vanish, appear or change name have diverged" {
+    provide { std.sys.MemFs } {
+        walk(["a", "b", "c"])?
+        assert (try walk(["b", "a", "c"])) == .Err(.Diverged("b"))
+        assert (try walk(["a", "c"])) == .Err(.Diverged("c"))
+        assert (try walk(["a", "new", "b", "c"])) == .Err(.Diverged("new"))
+        assert (try walk(["a", "b", "renamed"])) == .Err(.Diverged("renamed"))
+        walk(["a", "b", "c", "d"])?
+        walk(["a"])?
+        assert [t.name.clone() for t in traces()?] == ["a", "b", "c", "d"]
+    }
+}
+
+test "clearing a step doesn't let a later one take its place" {
+    provide { std.sys.MemFs } {
+        walk(["a", "b", "c"])?
+        clear("b")?
+        assert (try walk(["a", "c"])) == .Err(.Diverged("c"))
+    }
+}
+
+test "an idempotency key is the same in every life and differs by run and step" {
+    provide { std.sys.MemFs } {
+        let l = rise("/journal", "a")?
+        let first = l.key("bc")
+        let other_step = l.key("b")
+        Life.rest(move l)?
+        let m = rise("/journal", "a")?
+        let again = m.key("bc")
+        Life.rest(move m)?
+        let n = rise("/journal", "ab")?
+        let other_run = n.key("c")
+        Life.rest(move n)?
+        // Pinned: a new version must keep sending the keys an older one sent.
+        assert first == "c7dbb5eb378528e2caa4d8efa498ff94de00f4e24bc647a72732edb665c64df4"
+        assert again == first
+        assert other_step != first && other_run != first
+    }
+}
+
+/// A crash while settling leaves the step as it was or settled, and never sends.
+priv layer Target.Settle: std.sim.CutSweepTarget needs { std.sys.Fs, World } {
+    fn setup() fails { std.sys.IoError } {
+        World.reset()
+        leave_in_doubt() catch { _ => fail std.sys.io(.Invalid, "/journal") }
+    }
+    fn run() fails { std.sys.IoError } {
+        settle("send", 7) catch { _ => fail std.sys.io(.Invalid, "/journal") }
+        World.note_returned()
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let kept = match (try live(.Once)) {
+            .Ok(got) => got == 7
+            .Err(.InDoubt(_)) => World.returned() == 0
+            .Err(_) => false
+        }
+        kept && World.sends() == 1
+    }
+}
+
+priv fn clear_held() -> bool needs { std.sys.Fs, World } fails { Halt } {
+    let left = traces()?
+    let cleared = left.is_empty()
+    if !cleared && (World.returned() > 0 || left != [Trace { name: "send", at: 0, state: .Settled }]) { return false }
+    // A cleared step must really run again, not find a leftover result.
+    live(.Once)? == 7 && World.sends() == (if cleared { 2 } else { 1 })
+}
+
+/// A crash while clearing a settled step leaves all of it or none of it.
+priv layer Target.Clear: std.sim.CutSweepTarget needs { std.sys.Fs, World } {
+    fn setup() fails { std.sys.IoError } {
+        World.reset()
+        try { leave_in_doubt()?; settle("send", 7)? } catch { _ => fail std.sys.io(.Invalid, "/journal") }
+    }
+    fn run() fails { std.sys.IoError } {
+        clear("send") catch { _ => fail std.sys.io(.Invalid, "/journal") }
+        World.note_returned()
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        (try clear_held()) == .Ok(true)
+    }
+}
+
+test "settle survives a power cut at any write" {
+    provide { std.sim.SimDisk, std.sys.SimFs, World.Fake, Target.Settle } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 0
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}
+
+test "clear survives a power cut at any write" {
+    provide { std.sim.SimDisk, std.sys.SimFs, World.Fake, Target.Clear } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 0
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
     }
 }
