@@ -1,5 +1,7 @@
 # strigoi
 
+[![ci](https://github.com/aoprisan/strigoi/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/aoprisan/strigoi/actions/workflows/ci.yml)
+
 Durable execution for [Blood](https://blood-lang.org), as a library. Write a job as named steps. If the process crashes, start it again: finished steps return their recorded results instead of running, and the job carries on from there. There is no server, only a journal directory.
 
 In Romanian folklore, a *strigoi* is someone who won't stay dead. It has [runs](#example) that rise again, [actors](#undead-actors) that were never alive to begin with, and a [sexton](#the-sexton) to tend the graves.
