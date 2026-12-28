@@ -9,6 +9,8 @@ priv fn count(log: str, word: str) -> u64 {
 test "a second run repeats nothing" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
         std.sys.Fs.make_dir_all("/d")?
+        assert waits_for_approval()?
+        answer("/d", true)?
         assert activate("/d", "")? == 50
         let log = site_log("/d")?
         assert activate("/d", "")? == 50
@@ -32,13 +34,33 @@ test "an interrupted setpoint halts until someone settles it" {
 }
 
 /// The battery gets the setpoint, but the reply is lost.
-priv fn lose_setpoint_reply(dir: str) needs { std.sys.Fs } fails { strigoi.Halt, Fault } {
+priv fn lose_setpoint_reply(dir: str) needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt, Fault } {
     let l = strigoi.rise(std.path.join(dir, "journal"), RUN)?
     defer strigoi.Life.rest(move l)?
     let _ = strigoi.step(mut l, "reserve", .Retry) { => POWER_KW }?
+    let _ = try strigoi.omen<bool>(mut l, "approval", "ok?")
+    l.answer("approval", true)?
     let _ = strigoi.step(mut l, "send setpoint", .Once) { =>
         site_tell(dir, "setpoint $POWER_KW kW")?
         if true { fail Fault { msg: "no reply" } }
         POWER_KW
     }?
+}
+
+priv fn waits_for_approval() -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { strigoi.Halt, Fault } {
+    try { let _ = activate("/d", "")?; false } catch { strigoi.Halt.Awaiting(n) => n == "approval", _ => ? }
+}
+
+test "a refusal cancels the reservation and sends nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/d")?
+        assert waits_for_approval()?
+        assert waits_for_approval()?
+        answer("/d", false)?
+        assert activate("/d", "")? == 0
+        let log = site_log("/d")?
+        assert count(log, "reserve") == 1 && count(log, "cancel") == 1 && count(log, "setpoint") == 0
+        assert activate("/d", "")? == 0
+        assert site_log("/d")? == log
+    }
 }

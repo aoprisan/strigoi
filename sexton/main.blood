@@ -2,7 +2,7 @@
 namespace sexton
 
 @derive(cli.Command)
-@cli.Command(name: "sexton", version: "0.3.0")
+@cli.Command(name: "sexton", version: "0.4.0")
 priv enum Cli {
     /// List the runs and how far each one got
     Runs {
@@ -18,6 +18,28 @@ priv enum Cli {
     Steps {
         @cli.Command(positional: true, help: "The journal's directory")
         dir: str,
+        @cli.Command(help: "The run", value_name: "ID")
+        run: Option<str>,
+        @cli.Command(help: "The actor", value_name: "NAME")
+        actor: Option<str>,
+    }
+    /// Show the same steps with their times and tries
+    Chronicle {
+        @cli.Command(positional: true, help: "The journal's directory")
+        dir: str,
+        @cli.Command(help: "The run", value_name: "ID")
+        run: Option<str>,
+        @cli.Command(help: "The actor", value_name: "NAME")
+        actor: Option<str>,
+    }
+    /// Answer an omen: a step that waits for someone outside. An answer can't be changed
+    Answer {
+        @cli.Command(positional: true, help: "The journal's directory")
+        dir: str,
+        @cli.Command(positional: true, help: "The omen")
+        step: str,
+        @cli.Command(positional: true, help: "The answer as JSON, such as true, 50 or '\"text\"'")
+        json: str,
         @cli.Command(help: "The run", value_name: "ID")
         run: Option<str>,
         @cli.Command(help: "The actor", value_name: "NAME")
@@ -109,8 +131,14 @@ priv fn tend(c: Cli) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { 
         .Runs { dir } => runs(dir)?
         .Tombs { dir } => tombs(dir)?
         .Steps { dir, run, actor } => steps(dir, owner_of(run, actor)?)?
+        .Chronicle { dir, run, actor } => chronicle(dir, owner_of(run, actor)?)?
+        .Answer { dir, step, json, run, actor } => {
+            let value = parse(json)?
+            with_steps(dir, owner_of(run, actor)?) { l => l.answer(step, value)? }?
+            say("$step: answered $json")?
+        }
         .Settle { dir, step, json, run, actor } => {
-            let value = std.json.Value.parse(json) catch { _ => fail Fault { msg: "not JSON: $json" } }
+            let value = parse(json)?
             with_steps(dir, owner_of(run, actor)?) { l => l.settle(step, value)? }?
             say("$step: settled as $json")?
         }
@@ -143,13 +171,29 @@ priv fn tend(c: Cli) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { 
     }
 }
 
+priv fn parse(json: str) -> std.json.Value fails { Fault } {
+    std.json.Value.parse(json) catch { _ => fail Fault { msg: "not JSON: $json" } }
+}
+
 priv fn runs(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { strigoi.Halt, Fault } {
     let all = with_crypt(dir) { c => c.runs()? }?
     for run in all {
-        let traces = with_steps(dir, .Run(run.clone())) { l => l.steps()? }?
+        let (traces, fate) = with_steps(dir, .Run(run.clone())) { l => (l.steps()?, l.fate()?) }?
+        let line = "$run: ${count(traces.len(), "step")}"
         let open: u64 = 0
-        for t in traces { if t.state == .Started { open += 1 } }
-        say("$run: ${count(traces.len(), "step")}${if open > 0 { ", $open unfinished" } else { "" }}")?
+        let asked: u64 = 0
+        for t in traces {
+            if t.state == .Started { open += 1 }
+            if t.state == .Awaiting && fate == .Open { asked += 1 }
+        }
+        if open > 0 { line.push(", $open unfinished") }
+        if asked > 0 { line.push(", waiting for ${count(asked, "answer")}") }
+        match fate {
+            .Open => {}
+            .Abandoned => line.push(", abandoned but not all undone")
+            .Undone => line.push(", undone")
+        }
+        say(line)?
     }
 }
 
@@ -163,14 +207,46 @@ priv fn tombs(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { strigoi.Halt
 }
 
 priv fn steps(dir: str, owner: Owner) needs { std.sys.Fs, std.sys.Stdio } fails { strigoi.Halt, Fault } {
-    let traces = with_steps(dir, owner) { l => l.steps()? }?
-    if owner is .Run(run) && traces.is_empty() { fail Fault { msg: "no run called '$run'" } }
-    for t in traces { say("${t.at + 1}. ${t.name}: ${label(t.state)}")? }
+    for d in deeds(dir, owner)? { say("${d.at + 1}. ${d.name}: ${describe(d)}")? }
+}
+
+priv fn deeds(dir: str, owner: Owner) -> Vec<strigoi.Deed> needs { std.sys.Fs } fails { strigoi.Halt, Fault } {
+    let all = with_steps(dir, owner) { l => l.chronicle()? }?
+    if owner is .Run(run) && all.is_empty() { fail Fault { msg: "no run called '$run'" } }
+    all
+}
+
+priv fn chronicle(dir: str, owner: Owner) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { strigoi.Halt, Fault } {
+    let now = std.sys.Clock.wall()
+    for d in deeds(dir, owner)? {
+        let when = match d.began { .Some(t) => std.time.format_rfc3339(std.time.Timestamp { ns: t.ns - t.ns % 1_000_000_000 }), .None => "time not recorded" }
+        let long = match (d.began, d.ended) {
+            (.Some(from), .Some(to)) => ", took ${span(from, to)}"
+            (.Some(from), .None) if d.state == .Started || d.state == .Awaiting => ", ${span(from, now)} ago"
+            _ => ""
+        }
+        let tries = if d.tries > 1 { ", ${d.tries} tries" } else { "" }
+        say("$when  ${d.at + 1}. ${d.name}: ${describe(d)}$long$tries")?
+    }
+}
+
+priv fn describe(d: strigoi.Deed) -> str {
+    if d.state == .Awaiting && d.asks is .Some(question) { return "waiting for an answer: $question" }
+    label(d.state)
+}
+
+/// A clock that was set back makes no sense of a span, so that counts as nothing.
+priv fn span(from: std.time.Timestamp, to: std.time.Timestamp) -> str {
+    let ms: i64 = if to.ns > from.ns { (to.ns - from.ns) / 1_000_000 } else { 0 }
+    if ms < 1_000 { return "$ms ms" }
+    let s = ms / 1_000
+    if s < 120 { "$s s" } else if s < 7_200 { "${s / 60} min" } else if s < 172_800 { "${s / 3_600} h" } else { "${s / 86_400} days" }
 }
 
 priv fn label(s: strigoi.State) -> str {
     match s {
         .Started => "started, no result"
+        .Awaiting => "waiting for an answer"
         .Done => "done"
         .Settled => "settled by hand"
     }
@@ -215,8 +291,10 @@ priv fn say(line: str) needs { std.sys.Stdio } fails { Fault } {
 priv fn explain(h: strigoi.Halt) -> str {
     match h {
         .InDoubt(name) => "'$name' has no result yet: settle or clear it first"
+        .Awaiting(name) => "'$name' waits for an answer: use 'answer'"
+        .Abandoned(name) => "'$name' was given up: if the run isn't all undone, start it again to finish that"
         .Unknown(name) => "nothing here called '$name'"
-        .Finished(name) => "'$name' recorded its own result, which stays"
+        .Finished(name) => "'$name' has its result, which stays"
         .Corrupt(name) => "a record of '$name' can't be read"
         .Store(.Locked) => "the journal is in use: stop the process that holds it first"
         _ => "$h"

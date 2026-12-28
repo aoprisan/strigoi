@@ -37,7 +37,7 @@ pub struct Tomb {
 /// one directory at different times.
 pub fn Crypt.open(dir: str) -> Crypt needs { std.sys.Fs } fails { Halt } {
     let db = open_journal(dir)?
-    let life = Life { db, root: [], seen: Set.new(), past: Map.new(), at: 0, dues: [] }
+    let life = Life { db, root: [], seen: Set.new(), past: Map.new(), at: 0, dues: [], over: .None }
     Crypt { night: Night { life, actor: "", out: [] } }
 }
 
@@ -266,11 +266,20 @@ pub fn Crypt.vigil(mut c: Crypt, serve: (mut Crypt, str) -> bool fails E) needs 
 }
 
 /// Forgets a finished run. If its id is used again, every step runs again, `.Once` steps too. It
-/// won't bury a run with an unfinished step: that fails with `Halt.InDoubt`.
+/// won't bury a run with an unfinished step, which fails with `Halt.InDoubt` or `Halt.Awaiting`, or
+/// one that is only half undone, which fails with `Halt.Abandoned` and the run's name.
 pub fn Crypt.bury(mut c: Crypt, run: str) needs { std.sys.Fs } fails { Halt } {
-    let traces = read_traces(c.night.life.db, run_root(run))?
-    if traces.is_empty() { fail Halt.Unknown(run.clone()) }
-    for t in traces { if t.state == .Started { fail Halt.InDoubt(t.name.clone()) } }
+    enter(mut c.night.life, run_root(run))?
+    let deeds = c.night.life.chronicle()?
+    if deeds.is_empty() { fail Halt.Unknown(run.clone()) }
+    let fate = c.night.life.fate()?
+    for d in deeds {
+        // Nobody waits for these any more.
+        if fate == .Undone && (d.asks.is_some() || d.waits) { continue }
+        if d.state == .Started { fail Halt.InDoubt(d.name.clone()) }
+        if d.state == .Awaiting { fail Halt.Awaiting(d.name.clone()) }
+    }
+    if fate == .Abandoned { fail Halt.Abandoned(run.clone()) }
     let batch = kv.WriteBatch.new()
     forget(c.night.life.db, mut batch, run_root(run))?
     c.commit(batch)?

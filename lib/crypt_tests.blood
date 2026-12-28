@@ -296,7 +296,7 @@ priv fn actor_among_runs() -> bool needs { std.sys.Fs, std.sys.Clock } fails { H
 }
 
 test "burying a run forgets it, unless a step is unfinished" {
-    provide { std.sys.MemFs, FakeWorld } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
         assert record("old", "a", 1)? == 1
         leave_in_doubt()?
         assert (try bury("run")) == .Err(.InDoubt("send"))

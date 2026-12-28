@@ -12,6 +12,7 @@ pub fn activate(dir: str, pause: str) -> u64 needs { std.sys.Fs, std.sys.Clock, 
     for t in l.steps()? {
         match t.state {
             .Started => say("  open  ${t.name}: started earlier, no result recorded")
+            .Awaiting => say("  open  ${t.name}: asked earlier, no answer yet")
             .Done => say("  skip  ${t.name}: already done")
             .Settled => say("  skip  ${t.name}: result settled by hand")
         }
@@ -25,6 +26,13 @@ pub fn activate(dir: str, pause: str) -> u64 needs { std.sys.Fs, std.sys.Clock, 
         hang(pause == "reserve")
         POWER_KW
     }?
+
+    // A person decides. Until they do, this halts, and nothing stays in memory.
+    let approved = strigoi.omen<bool>(mut l, "approval", "Send $POWER_KW kW to the battery?")?
+    if !approved {
+        call_off(mut l, dir, pause)?
+        return 0
+    }
 
     // The battery obeys every setpoint it hears, so this one must not repeat on its own.
     let sent = strigoi.step(mut l, "send setpoint", .Once) { =>
@@ -55,6 +63,20 @@ pub fn activate(dir: str, pause: str) -> u64 needs { std.sys.Fs, std.sys.Clock, 
         site_ask(dir, settle_key, "settle $measured kW")?
         hang(pause == "settle")
         measured
+    }?
+}
+
+/// Undoes what was done so far: only the reservation, since nothing else can precede a refusal.
+priv fn call_off(mut l: strigoi.Life, dir: str, pause: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { strigoi.Halt, Fault } {
+    let key = l.key("undo reserve")
+    strigoi.unwind(mut l) { l, name =>
+        if name != "reserve" { return false }
+        strigoi.undo(mut l, name, .Retry) { kw: u64 =>
+            say("  undo  reserve")
+            site_ask(dir, key, "cancel $kw kW")?
+            hang(pause == "undo reserve")
+        }?
+        true
     }?
 }
 

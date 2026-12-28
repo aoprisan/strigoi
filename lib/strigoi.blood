@@ -25,6 +25,10 @@ pub enum Halt {
     Unknown(str)
     /// The step recorded its own result, which `settle` won't overwrite.
     Finished(str)
+    /// The step is an omen that nobody has answered yet: see [[strigoi.omen]].
+    Awaiting(str)
+    /// The run was given up with [[strigoi.unwind]], so it starts no new steps.
+    Abandoned(str)
     /// [[strigoi.haunt]] has used up every try, in this life or earlier ones.
     Spent(str)
     /// The journal could not be read or written.
@@ -36,7 +40,9 @@ pub enum Halt {
 pub enum State {
     /// It started, and nothing says how it ended: it failed, was cut off, or is in doubt.
     Started
-    /// It recorded its own result.
+    /// It is an omen waiting for an answer.
+    Awaiting
+    /// It recorded its own result, or its omen was answered.
     Done
     /// Someone recorded its result with [[strigoi.Life.settle]].
     Settled
@@ -50,6 +56,37 @@ pub struct Trace {
     pub state: State
 }
 
+/// All that is recorded about a step but its result: see [[strigoi.Life.chronicle]].
+@derive(Eq, Show)
+pub struct Deed {
+    pub name: str
+    pub at: u64
+    pub state: State
+    /// When it first started. `.None` if a version before 0.4 recorded it.
+    pub began: Option<std.time.Timestamp>
+    /// When its result was recorded.
+    pub ended: Option<std.time.Timestamp>
+    /// How often [[strigoi.haunt]] tried. 0 for any other step.
+    pub tries: u64
+    /// The question, if it is an omen.
+    pub asks: Option<str>
+    /// Whether it is a [[strigoi.sleep_until]].
+    pub waits: bool
+}
+
+/// Whether a run is still going.
+@derive(Copy, Eq, Show)
+pub enum Fate {
+    Open
+    /// [[strigoi.unwind]] began, but hasn't undone everything yet.
+    Abandoned
+    /// Everything there was to undo is undone.
+    Undone
+}
+
+/// Not a name anyone gives a step. It holds what is recorded about the run as a whole.
+const RUN_MARK: str = "\0"
+
 /// One process's hold on a run: opened by [[strigoi.rise]], closed by [[strigoi.Life.rest]].
 pub linear struct Life {
     priv db: Journal
@@ -62,6 +99,8 @@ pub linear struct Life {
     priv at: u64
     /// Entries that go to disk with the next write.
     priv dues: Vec<kv.Entry>
+    /// How many places the run had used when it was abandoned, or `.None` while it goes on.
+    priv over: Option<u64>
 }
 
 /// Opens the journal in `dir` for `run`. The directory is locked until the life rests, so a
@@ -71,12 +110,14 @@ pub fn rise(dir: str, run: str) -> Life needs { std.sys.Fs } fails { Halt } {
     errdefer { let _ = try close_journal(move db) }
     let root = run_root(run)
     let past = past_of(db, root)?
-    Life { db, root, seen: Set.new(), past, at: 0, dues: [] }
+    let over = read_over(mut db, root)?
+    Life { db, root, seen: Set.new(), past, at: 0, dues: [], over }
 }
 
 /// Points a life at the run whose keys start with `root`, as if it had just risen.
 priv fn enter(mut l: Life, move root: Vec<u8>) needs { std.sys.Fs } fails { Halt } {
     l.past = past_of(l.db, root)?
+    l.over = read_over(mut l.db, root)?
     l.root = move root
     l.seen = Set.new()
     l.at = 0
@@ -113,7 +154,7 @@ pub fn Life.rest(move l: Life) needs { std.sys.Fs } fails { Halt } {
 ///
 /// Errors raised by `op` pass through unchanged. Catch them with a block, `try { step(..)? } catch
 /// { .. }`: the short form `try step(..)` takes one error type, and `op`'s comes on top of `Halt`.
-pub fn step<T: std.Json>(mut l: Life, name: str, policy: Policy, op: () -> T fails E) -> T needs { std.sys.Fs } fails { Halt, E } {
+pub fn step<T: std.Json>(mut l: Life, name: str, policy: Policy, op: () -> T fails E) -> T needs { std.sys.Fs, std.sys.Clock } fails { Halt, E } {
     let at = l.claim(name)?
     match l.lookup(name, "done")? {
         .Some(raw) => return std.json.decode_bytes<T>(raw) catch { _ => fail Halt.Corrupt(name.clone()) }
@@ -122,8 +163,7 @@ pub fn step<T: std.Json>(mut l: Life, name: str, policy: Policy, op: () -> T fai
     if policy == .Once && l.lookup(name, "started")?.is_some() { fail Halt.InDoubt(name.clone()) }
     l.begin(name, at)?
     let value = op()?
-    let text = std.json.encode(value)
-    l.mark(name, "done", std.bytes.of_str(text))?
+    l.finish(name, std.json.encode(value))?
     value
 }
 
@@ -158,12 +198,12 @@ pub fn haunt<T: std.Json, F>(mut l: Life, name: str, how: Haunting, op: () -> Re
     while true {
         tried += 1
         let batch = kv.WriteBatch.new()
-        batch.put(key_of(l.root, name, "started"), place_bytes(at))
+        if tried == 1 { batch.put(key_of(l.root, name, "started"), start_bytes(at, std.sys.Clock.wall())) }
         batch.put(key_of(l.root, name, "tries"), std.bytes.of_str(std.json.encode(tried)))
         l.write(mut batch)?
         match move op() {
             .Ok(value) => {
-                l.mark(name, "done", std.bytes.of_str(std.json.encode(value)))?
+                l.finish(name, std.json.encode(value))?
                 return .Ok(value)
             }
             .Err(e) => if tried >= how.tries { return .Err(e) }
@@ -189,14 +229,44 @@ pub fn sleep_until(mut l: Life, name: str, deadline: std.time.Timestamp) needs {
         .Some(raw) => std.json.decode_bytes<i64>(raw) catch { _ => fail Halt.Corrupt(name.clone()) }
         .None => {
             let batch = kv.WriteBatch.new()
-            batch.put(key_of(l.root, name, "started"), place_bytes(at))
+            batch.put(key_of(l.root, name, "started"), start_bytes(at, std.sys.Clock.wall()))
             batch.put(key_of(l.root, name, "until"), std.bytes.of_str(std.json.encode(deadline.ns)))
             l.write(mut batch)?
             deadline.ns
         }
     }
     while std.sys.Clock.wall().ns < until { doze(until) }
-    l.mark(name, "done", std.bytes.of_str(std.json.encode(until)))?
+    l.finish(name, std.json.encode(until))?
+}
+
+/// A step that only someone outside can finish: asks `question`, and returns the answer once there is
+/// one. Until then it halts as `Awaiting`. The question is on disk when it does.
+///
+/// Nobody can answer while this process holds the journal. So let the halt end the process, have
+/// someone [[strigoi.Life.answer]], and start again.
+pub fn omen<T: std.Json>(mut l: Life, name: str, question: str) -> T needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let at = l.claim(name)?
+    if l.lookup(name, "done")? is .Some(raw) {
+        return std.json.decode_bytes<T>(raw) catch { _ => fail Halt.Corrupt(name.clone()) }
+    }
+    if l.lookup(name, "omen")?.is_none() {
+        // It was another kind of step before, and that one never finished.
+        if l.lookup(name, "started")?.is_some() { fail Halt.InDoubt(name.clone()) }
+        let batch = kv.WriteBatch.new()
+        batch.put(key_of(l.root, name, "started"), start_bytes(at, std.sys.Clock.wall()))
+        batch.put(key_of(l.root, name, "omen"), std.bytes.of_str(question))
+        l.write(mut batch)?
+    }
+    fail Halt.Awaiting(name.clone())
+}
+
+/// Answers an [[strigoi.omen]]. The value must encode as the type the omen returns. An answer stands:
+/// the run may have acted on it, so a second one fails with `Halt.Finished`.
+pub fn Life.answer<T: std.Json>(mut l: Life, name: str, value: T) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    if l.lookup(name, "omen")?.is_none() { fail Halt.Unknown(name.clone()) }
+    if l.lookup(name, "done")?.is_some() { fail Halt.Finished(name.clone()) }
+    if l.over.is_some() { fail Halt.Abandoned(name.clone()) }
+    l.finish(name, std.json.encode(value))?
 }
 
 /// Sleeps towards `until` for at most a minute, since the wall clock may change meanwhile.
@@ -206,18 +276,98 @@ priv fn doze(until: i64) needs { std.sys.Clock } {
     if left.ns > 0 { std.sys.Clock.sleep(if left.ns < minute.ns { left } else { minute }) }
 }
 
+/// Gives the run up and undoes its finished steps, the last one first.
+///
+/// The decision is on disk before anything is undone. From then on the run starts no new step: any
+/// life that tries halts as `Abandoned`. Finished steps still return their results, so a later life
+/// gets back here if the code branches on recorded results. If it doesn't, check
+/// [[strigoi.Life.fate]] first thing after `rise`.
+///
+/// `each` gets the name of a finished step and should [[strigoi.undo]] it. It returns true if that is
+/// done or the step needs no undoing, and false for a name it doesn't know, which fails with
+/// `Halt.Unknown`. It isn't asked about waits and omens. It may be asked again in a later life.
+///
+/// A step that started but has no result stops the unwinding with `Halt.InDoubt`, since nobody knows
+/// if there is something to undo. Settle it if it took effect, clear it if it didn't.
+pub fn unwind(mut l: Life, each: (mut Life, str) -> bool fails E) needs { std.sys.Fs, std.sys.Clock } fails { Halt, E } {
+    if l.fate()? == .Undone { return }
+    let count = l.abandon()?
+    let deeds = l.chronicle()?
+    let i = deeds.len()
+    while i > 0 {
+        i -= 1
+        let d = deeds[i].clone()
+        if d.at >= count || d.asks.is_some() || d.waits { continue }
+        if d.state == .Started { fail Halt.InDoubt(d.name) }
+        if l.lookup(undo_name(d.name), "done")?.is_some() { continue }
+        if !each(mut l, d.name)? { fail Halt.Unknown(d.name) }
+    }
+    l.mark(RUN_MARK, "undone", time_bytes(std.sys.Clock.wall()))?
+}
+
+/// Undoes the step `name` by running `op` with its recorded result. Call it from
+/// [[strigoi.unwind]].
+///
+/// The undo is a step of its own, called `undo NAME`, with the same promises as [[strigoi.step]]. If
+/// it is in doubt, settle or clear it by that name. `l.key("undo NAME")` is its idempotency key.
+pub fn undo<T: std.Json>(mut l: Life, name: str, policy: Policy, op: (T) -> () fails E) needs { std.sys.Fs, std.sys.Clock } fails { Halt, E } {
+    let count = l.over ?? { fail Halt.Unknown(name.clone()) }
+    let mark = undo_name(name)
+    if l.lookup(mark, "done")?.is_some() { return }
+    let place = l.place_of(name)? ?? { fail Halt.Unknown(name.clone()) }
+    if place >= count { fail Halt.Unknown(name.clone()) }
+    let raw = l.lookup(name, "done")? ?? { fail Halt.InDoubt(name.clone()) }
+    let value = std.json.decode_bytes<T>(raw) catch { _ => fail Halt.Corrupt(name.clone()) }
+    if policy == .Once && l.lookup(mark, "started")?.is_some() { fail Halt.InDoubt(mark) }
+    let at = count
+    for t in l.steps()? { if t.at >= at { at = t.at + 1 } }
+    l.begin(mark, at)?
+    op(value)?
+    l.finish(mark, "true")?
+}
+
+/// Whether the run is open, being undone or all undone.
+pub fn Life.fate(mut l: Life) -> Fate needs { std.sys.Fs } fails { Halt } {
+    if l.over.is_none() { return .Open }
+    if l.lookup(RUN_MARK, "undone")?.is_some() { .Undone } else { .Abandoned }
+}
+
+/// Records the decision, unless an earlier life did. Returns how many places the run had used.
+priv fn Life.abandon(mut l: Life) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    if l.over is .Some(count) { return count }
+    let traces = l.steps()?
+    let count: u64 = 0
+    for t in traces {
+        for other in traces { if other.name == undo_name(t.name) { fail Halt.Reused(other.name.clone()) } }
+        if t.at >= count { count = t.at + 1 }
+    }
+    l.mark(RUN_MARK, "abandoned", start_bytes(count, std.sys.Clock.wall()))?
+    l.over = .Some(count)
+    count
+}
+
+/// How many places a run had used when it was abandoned, or `.None` if it wasn't.
+priv fn read_over(mut db: Journal, root: [u8]) -> Option<u64> needs { std.sys.Fs } fails { Halt } {
+    let .Some(raw) = read_journal(mut db, key_of(root, RUN_MARK, "abandoned"))? else { return .None }
+    .Some(place_from(raw) ?? { fail Halt.Corrupt("") })
+}
+
+priv fn undo_name(name: str) -> str { "undo $name" }
+
 /// Records `value` as the result of a step that started but never finished, once someone has found
 /// out what really happened. A later life then returns it without running the step. The value must
 /// encode as the type the step returns; settle again to correct it.
-pub fn Life.settle<T: std.Json>(mut l: Life, name: str, value: T) needs { std.sys.Fs } fails { Halt } {
+pub fn Life.settle<T: std.Json>(mut l: Life, name: str, value: T) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
     match l.state_of(name)? {
         .None => fail Halt.Unknown(name.clone())
         .Some(.Done) => fail Halt.Finished(name.clone())
+        .Some(.Awaiting) => fail Halt.Awaiting(name.clone())
         .Some(_) => {}
     }
     let batch = kv.WriteBatch.new()
     batch.put(key_of(l.root, name, "done"), std.bytes.of_str(std.json.encode(value)))
     batch.put(key_of(l.root, name, "settled"), [])
+    batch.put(key_of(l.root, name, "ended"), time_bytes(std.sys.Clock.wall()))
     l.write(mut batch)?
 }
 
@@ -232,6 +382,8 @@ pub fn Life.clear(mut l: Life, name: str) needs { std.sys.Fs } fails { Halt } {
     push_part(mut prefix, name)
     let batch = kv.WriteBatch.new()
     forget(l.db, mut batch, prefix)?
+    // If that was an undo, it has to happen again.
+    batch.delete(key_of(l.root, RUN_MARK, "undone"))
     l.write(mut batch)?
 }
 
@@ -247,10 +399,17 @@ pub fn Life.steps(l: Life) -> Vec<Trace> needs { std.sys.Fs } fails { Halt } {
     read_traces(l.db, l.root)?
 }
 
+/// The same steps with their times, tries and questions. The times come from the wall clock. They
+/// are for people to read, and nothing depends on them.
+pub fn Life.chronicle(l: Life) -> Vec<Deed> needs { std.sys.Fs } fails { Halt } {
+    read_deeds(l.db, l.root)?
+}
+
 /// Takes `name` for this life and returns its place in the run. It stays taken even if the step
 /// then fails.
 priv fn Life.claim(mut l: Life, name: str) -> u64 needs { std.sys.Fs } fails { Halt } {
     if l.seen.contains(name) { fail Halt.Reused(name.clone()) }
+    if l.over.is_some() && l.lookup(name, "done")?.is_none() { fail Halt.Abandoned(name.clone()) }
     let at = l.at
     if l.past.get_view(at) is .Some(before) && before != name { fail Halt.Diverged(name.clone()) }
     if l.place_of(name)? is .Some(before) && before != at { fail Halt.Diverged(name.clone()) }
@@ -259,8 +418,21 @@ priv fn Life.claim(mut l: Life, name: str) -> u64 needs { std.sys.Fs } fails { H
     at
 }
 
-priv fn Life.begin(mut l: Life, name: str, at: u64) needs { std.sys.Fs } fails { Halt } {
-    l.mark(name, "started", place_bytes(at))?
+/// The start is on disk when this returns. An earlier life's start stands, with its time.
+priv fn Life.begin(mut l: Life, name: str, at: u64) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    if l.lookup(name, "started")?.is_none() {
+        l.mark(name, "started", start_bytes(at, std.sys.Clock.wall()))?
+    } else if !l.dues.is_empty() {
+        l.write(mut kv.WriteBatch.new())?
+    }
+}
+
+/// The result is on disk when this returns.
+priv fn Life.finish(mut l: Life, name: str, json: str) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let batch = kv.WriteBatch.new()
+    batch.put(key_of(l.root, name, "done"), std.bytes.of_str(json))
+    batch.put(key_of(l.root, name, "ended"), time_bytes(std.sys.Clock.wall()))
+    l.write(mut batch)?
 }
 
 priv fn Life.place_of(mut l: Life, name: str) -> Option<u64> needs { std.sys.Fs } fails { Halt } {
@@ -272,6 +444,7 @@ priv fn Life.state_of(mut l: Life, name: str) -> Option<State> needs { std.sys.F
     if l.lookup(name, "started")?.is_none() { return .None }
     if l.lookup(name, "settled")?.is_some() { return .Some(.Settled) }
     if l.lookup(name, "done")?.is_some() { return .Some(.Done) }
+    if l.lookup(name, "omen")?.is_some() { return .Some(.Awaiting) }
     .Some(.Started)
 }
 
@@ -286,29 +459,67 @@ priv fn place_from(raw: [u8]) -> Option<u64> {
     r.u64_be()
 }
 
+/// A place and the time, as a step's "started" holds them. Before 0.4 it held only the place.
+priv fn start_bytes(at: u64, now: std.time.Timestamp) -> Vec<u8> {
+    let out = place_bytes(at)
+    out.append_move(time_bytes(now))
+    out
+}
+
+priv fn time_bytes(t: std.time.Timestamp) -> Vec<u8> { place_bytes(t.ns.to_u64()) }
+
+priv fn time_from(raw: [u8]) -> Option<std.time.Timestamp> {
+    let ns = place_from(raw)?
+    .Some(std.time.Timestamp { ns: ns.to_i64() })
+}
+
 priv fn read_traces(db: Journal, root: [u8]) -> Vec<Trace> needs { std.sys.Fs } fails { Halt } {
-    let entries = scan_journal(db, root)?
     let out: Vec<Trace> = []
-    let done: Set<str> = Set.new()
-    let settled: Set<str> = Set.new()
-    for e in entries {
+    for d in read_deeds(db, root)? { out.push(Trace { name: d.name.clone(), at: d.at, state: d.state }) }
+    out
+}
+
+priv fn read_deeds(db: Journal, root: [u8]) -> Vec<Deed> needs { std.sys.Fs } fails { Halt } {
+    let all: Vec<Deed> = []
+    // A step's fields lie side by side, but not in an order to rely on.
+    let fields: Map<str, Vec<u8>> = Map.new()
+    let last: Option<str> = .None
+    for e in scan_journal(db, root)? {
         let r = std.bytes.Reader.new(e.key[root.len()..])
         let name = take_part(mut r) ?? { fail Halt.Corrupt("") }
         let field = take_part(mut r) ?? { fail Halt.Corrupt(name) }
-        if field == "started" {
-            let at = place_from(e.value) ?? { fail Halt.Corrupt(name) }
-            out.push(Trace { name, at, state: .Started })
-        } else if field == "done" {
-            let _ = done.insert(name)
-        } else if field == "settled" {
-            let _ = settled.insert(name)
+        if last is .Some(before) && before != name {
+            if deed_from(before, fields)? is .Some(d) { all.push(d) }
+            fields = Map.new()
         }
+        fields.insert(field, e.value.clone())
+        last = .Some(name)
     }
-    for t in mut out {
-        if settled.contains(t.name) { t.state = .Settled } else if done.contains(t.name) { t.state = .Done }
+    if last is .Some(name) && deed_from(name, fields)? is .Some(d) { all.push(d) }
+    all.sort_by_key { d => d.at }
+    all
+}
+
+/// `.None` if the step never started, as with what is recorded about the run itself.
+priv fn deed_from(name: str, fields: Map<str, Vec<u8>>) -> Option<Deed> fails { Halt } {
+    let .Some(start) = fields.lookup("started") else { return .None }
+    let at = place_from(start) ?? { fail Halt.Corrupt(name.clone()) }
+    let asks: Option<str> = match fields.lookup("omen") {
+        .Some(raw) => .Some(std.bytes.to_str(raw) catch { _ => fail Halt.Corrupt(name.clone()) })
+        .None => .None
     }
-    out.sort_by_key { t => t.at }
-    out
+    let tries: u64 = match fields.lookup("tries") {
+        .Some(raw) => std.json.decode_bytes<u64>(raw) catch { _ => fail Halt.Corrupt(name.clone()) }
+        .None => 0
+    }
+    let ended: Option<std.time.Timestamp> = match fields.lookup("ended") { .Some(raw) => time_from(raw), .None => .None }
+    .Some(Deed {
+        name: name.clone(), at, tries, ended, waits: fields.contains("until")
+        state: if fields.contains("settled") { .Settled } else if fields.contains("done") { .Done }
+            else if asks.is_some() { .Awaiting } else { .Started }
+        began: if start.len() >= 16 { time_from(start[8..]) } else { .None }
+        asks
+    })
 }
 
 priv fn take_part(mut r: std.bytes.Reader) -> Option<str> {

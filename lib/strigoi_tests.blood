@@ -26,7 +26,7 @@ priv layer FakeWorld(): World {
 }
 
 /// One life of the run under test: send, get 7 back, finish.
-priv fn live(policy: Policy) -> u64 needs { std.sys.Fs, World } fails { Halt } {
+priv fn live(policy: Policy) -> u64 needs { std.sys.Fs, std.sys.Clock, World } fails { Halt } {
     let l = rise("/journal", "run")?
     defer Life.rest(move l)?
     let got = step(mut l, "send", policy) { => World.send(); 7u64 }?
@@ -36,19 +36,19 @@ priv fn live(policy: Policy) -> u64 needs { std.sys.Fs, World } fails { Halt } {
 
 /// Another run, long enough that the next writes straddle two disk sectors. Then the power can keep
 /// the second half of a write and lose the first.
-priv fn pad(bytes: u64) needs { std.sys.Fs } fails { Halt } {
+priv fn pad(bytes: u64) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
     let l = rise("/journal", "pad")?
     defer Life.rest(move l)?
     let _ = step(mut l, "pad", .Retry) { => std.text.repeat("x", bytes) }?
 }
 
-priv fn cut_run(policy: Policy) needs { std.sys.Fs, World } fails { std.sys.IoError } {
+priv fn cut_run(policy: Policy) needs { std.sys.Fs, std.sys.Clock, World } fails { std.sys.IoError } {
     let _ = try { pad(300)?; live(policy)? } catch { _ => fail std.sys.io(.Invalid, "/journal") }
 }
 
 /// After the crash, start again twice. The journal must open, and a step that returned to its
 /// caller before the crash must never send again.
-priv fn recovers_once() -> bool needs { std.sys.Fs, World } {
+priv fn recovers_once() -> bool needs { std.sys.Fs, std.sys.Clock, World } {
     let before = World.sends()
     let returned = World.returned() > 0
     for _ in 0u64..2u64 {
@@ -62,7 +62,7 @@ priv fn recovers_once() -> bool needs { std.sys.Fs, World } {
 }
 
 /// `.Retry` must always get there in the end, and still not repeat a step that returned.
-priv fn recovers_retry() -> bool needs { std.sys.Fs, World } {
+priv fn recovers_retry() -> bool needs { std.sys.Fs, std.sys.Clock, World } {
     let before = World.sends()
     let returned = World.returned() > 0
     for _ in 0u64..2u64 {
@@ -71,20 +71,20 @@ priv fn recovers_retry() -> bool needs { std.sys.Fs, World } {
     if returned { World.sends() == before } else { World.sends() <= before + 1 }
 }
 
-priv layer Target.Once: std.sim.CutSweepTarget needs { std.sys.Fs, World } {
+priv layer Target.Once: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, World } {
     fn setup() fails { std.sys.IoError } { World.reset() }
     fn run() fails { std.sys.IoError } { cut_run(.Once)? }
     fn verify() -> bool fails { std.sys.IoError } { recovers_once() }
 }
 
-priv layer Target.Retry: std.sim.CutSweepTarget needs { std.sys.Fs, World } {
+priv layer Target.Retry: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, World } {
     fn setup() fails { std.sys.IoError } { World.reset() }
     fn run() fails { std.sys.IoError } { cut_run(.Retry)? }
     fn verify() -> bool fails { std.sys.IoError } { recovers_retry() }
 }
 
 test "a .Once step is sent at most once, wherever the power fails" {
-    provide { std.sim.SimDisk, std.sys.SimFs, FakeWorld, Target.Once } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Once } {
         let sweep = std.sim.sim_fs_cut_sweep()?
         assert sweep.baseline()
         assert sweep.edges() > 0
@@ -94,7 +94,7 @@ test "a .Once step is sent at most once, wherever the power fails" {
 }
 
 test "a .Retry step finishes, wherever the power fails" {
-    provide { std.sim.SimDisk, std.sys.SimFs, FakeWorld, Target.Retry } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Retry } {
         let sweep = std.sim.sim_fs_cut_sweep()?
         assert sweep.baseline()
         assert sweep.edges() > 0
@@ -104,21 +104,21 @@ test "a .Retry step finishes, wherever the power fails" {
 }
 
 test "a finished step returns its recorded result" {
-    provide { std.sys.MemFs, FakeWorld } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
         assert live(.Once)? == 7
         assert live(.Once)? == 7
         assert World.sends() == 1
     }
 }
 
-priv fn time_out(policy: Policy) -> u64 needs { std.sys.Fs, World } fails { Halt, Outage } {
+priv fn time_out(policy: Policy) -> u64 needs { std.sys.Fs, std.sys.Clock, World } fails { Halt, Outage } {
     let l = rise("/journal", "run")?
     defer Life.rest(move l)?
     step(mut l, "send", policy) { => World.send(); fail Outage.TimedOut }?
 }
 
 test "a failed .Once step is in doubt afterwards" {
-    provide { std.sys.MemFs, FakeWorld } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
         let first = try { time_out(.Once)?; false } catch { Outage.TimedOut => true, _ => ? }
         assert first
         assert (try live(.Once)) == .Err(.InDoubt("send"))
@@ -127,7 +127,7 @@ test "a failed .Once step is in doubt afterwards" {
 }
 
 test "a failed .Retry step runs again" {
-    provide { std.sys.MemFs, FakeWorld } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
         let first = try { time_out(.Retry)?; false } catch { Outage.TimedOut => true, _ => ? }
         assert first
         assert live(.Retry)? == 7
@@ -136,7 +136,7 @@ test "a failed .Retry step runs again" {
 }
 
 test "a step name works once per life, even after a failure" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         let l = rise("/journal", "run")?
         defer Life.rest(move l)?
         assert step(mut l, "a", .Retry) { => 1u64 }? == 1
@@ -150,14 +150,14 @@ test "a step name works once per life, even after a failure" {
 }
 
 /// A whole life with one step that returns `n`.
-priv fn record(run: str, name: str, n: u64) -> u64 needs { std.sys.Fs } fails { Halt } {
+priv fn record(run: str, name: str, n: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
     let l = rise("/journal", run)?
     defer Life.rest(move l)?
     step(mut l, name, .Once) { => n }?
 }
 
 test "a result that no longer fits its type is corrupt, not a default" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         assert record("run", "a", 1)? == 1
         let l = rise("/journal", "run")?
         defer Life.rest(move l)?
@@ -167,7 +167,7 @@ test "a result that no longer fits its type is corrupt, not a default" {
 }
 
 test "runs and steps with similar names stay apart" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         assert record("a", "bc", 1)? == 1
         assert record("ab", "c", 2)? == 2
         assert record("aa", "b", 3)? == 3
@@ -175,7 +175,7 @@ test "runs and steps with similar names stay apart" {
     }
 }
 
-priv fn block_try() -> bool needs { std.sys.Fs } fails { Halt } {
+priv fn block_try() -> bool needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
     let l = rise("/journal", "block")?
     defer Life.rest(move l)?
     try { step(mut l, "a", .Retry) { => if true { fail Outage.TimedOut }; 1u64 }?; false } catch {
@@ -185,11 +185,11 @@ priv fn block_try() -> bool needs { std.sys.Fs } fails { Halt } {
 }
 
 test "a try block catches a failure from op" {
-    provide { std.sys.MemFs } { assert block_try()? }
+    provide { std.sys.MemFs, std.sys.Clock.Test } { assert block_try()? }
 }
 
 test "a journal has one owner at a time" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         let l = rise("/journal", "run")?
         defer Life.rest(move l)?
         let locked = try { Life.rest(rise("/journal", "other")?)?; false } catch { Halt.Store(e) => e == .Locked, _ => ? }
@@ -198,13 +198,13 @@ test "a journal has one owner at a time" {
 }
 
 /// Walks the named steps in one life; each returns its own name.
-priv fn walk(names: [str]) needs { std.sys.Fs } fails { Halt } {
+priv fn walk(names: [str]) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
     let l = rise("/journal", "run")?
     defer Life.rest(move l)?
     for n in names { let _ = step(mut l, n, .Once) { => n.clone() }? }
 }
 
-priv fn settle(name: str, value: u64) needs { std.sys.Fs } fails { Halt } {
+priv fn settle(name: str, value: u64) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
     let l = rise("/journal", "run")?
     defer Life.rest(move l)?
     l.settle(name, value)?
@@ -223,12 +223,12 @@ priv fn traces() -> Vec<Trace> needs { std.sys.Fs } fails { Halt } {
 }
 
 /// Leaves "send" started and unfinished, with one message sent.
-priv fn leave_in_doubt() needs { std.sys.Fs, World } fails { Halt } {
+priv fn leave_in_doubt() needs { std.sys.Fs, std.sys.Clock, World } fails { Halt } {
     let _ = time_out(.Once) catch { Outage.TimedOut => 0, _ => ? }
 }
 
 test "settle gives an in-doubt step its result without running it" {
-    provide { std.sys.MemFs, FakeWorld } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
         leave_in_doubt()?
         settle("send", 7)?
         assert live(.Once)? == 7
@@ -238,14 +238,14 @@ test "settle gives an in-doubt step its result without running it" {
 }
 
 test "settle can be corrected, but never replaces a step's own result" {
-    provide { std.sys.MemFs, FakeWorld } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
         leave_in_doubt()?
         settle("send", 1)?
         settle("send", 7)?
         assert live(.Once)? == 7
         assert (try settle("sned", 1)) == .Err(.Unknown("sned"))
     }
-    provide { std.sys.MemFs, FakeWorld } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
         assert live(.Once)? == 7
         assert (try settle("send", 1)) == .Err(.Finished("send"))
         assert live(.Once)? == 7
@@ -253,7 +253,7 @@ test "settle can be corrected, but never replaces a step's own result" {
 }
 
 test "clear lets an in-doubt step run again" {
-    provide { std.sys.MemFs, FakeWorld } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
         leave_in_doubt()?
         assert (try clear("sned")) == .Err(.Unknown("sned"))
         clear("send")?
@@ -264,7 +264,7 @@ test "clear lets an in-doubt step run again" {
 }
 
 test "a cleared step takes its old place back" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         walk(["a", "b", "c"])?
         clear("b")?
         walk(["a", "b", "c"])?
@@ -273,7 +273,7 @@ test "a cleared step takes its old place back" {
 }
 
 test "steps are listed in the order they ran, for this run only" {
-    provide { std.sys.MemFs, FakeWorld } {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
         assert record("other", "x", 1)? == 1
         walk(["zeta", "alpha"])?
         let l = rise("/journal", "run")?
@@ -291,7 +291,7 @@ test "steps are listed in the order they ran, for this run only" {
 }
 
 test "steps that swap, vanish, appear or change name have diverged" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         walk(["a", "b", "c"])?
         assert (try walk(["b", "a", "c"])) == .Err(.Diverged("b"))
         assert (try walk(["a", "c"])) == .Err(.Diverged("c"))
@@ -304,7 +304,7 @@ test "steps that swap, vanish, appear or change name have diverged" {
 }
 
 test "clearing a step doesn't let a later one take its place" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         walk(["a", "b", "c"])?
         clear("b")?
         assert (try walk(["a", "c"])) == .Err(.Diverged("c"))
@@ -312,7 +312,7 @@ test "clearing a step doesn't let a later one take its place" {
 }
 
 test "an idempotency key is the same in every life and differs by run and step" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         let l = rise("/journal", "a")?
         let first = l.key("bc")
         let other_step = l.key("b")
@@ -331,7 +331,7 @@ test "an idempotency key is the same in every life and differs by run and step" 
 }
 
 /// A crash while settling leaves the step as it was or settled, and never sends.
-priv layer Target.Settle: std.sim.CutSweepTarget needs { std.sys.Fs, World } {
+priv layer Target.Settle: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, World } {
     fn setup() fails { std.sys.IoError } {
         World.reset()
         try { pad(200)?; leave_in_doubt()? } catch { _ => fail std.sys.io(.Invalid, "/journal") }
@@ -350,7 +350,7 @@ priv layer Target.Settle: std.sim.CutSweepTarget needs { std.sys.Fs, World } {
     }
 }
 
-priv fn clear_held() -> bool needs { std.sys.Fs, World } fails { Halt } {
+priv fn clear_held() -> bool needs { std.sys.Fs, std.sys.Clock, World } fails { Halt } {
     let left = traces()?
     let cleared = left.is_empty()
     if !cleared && (World.returned() > 0 || left != [Trace { name: "send", at: 0, state: .Settled }]) { return false }
@@ -359,7 +359,7 @@ priv fn clear_held() -> bool needs { std.sys.Fs, World } fails { Halt } {
 }
 
 /// A crash while clearing a settled step leaves all of it or none of it.
-priv layer Target.Clear: std.sim.CutSweepTarget needs { std.sys.Fs, World } {
+priv layer Target.Clear: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, World } {
     fn setup() fails { std.sys.IoError } {
         World.reset()
         try { pad(150)?; leave_in_doubt()?; settle("send", 7)? } catch { _ => fail std.sys.io(.Invalid, "/journal") }
@@ -374,7 +374,7 @@ priv layer Target.Clear: std.sim.CutSweepTarget needs { std.sys.Fs, World } {
 }
 
 test "settle survives a power cut at any write" {
-    provide { std.sim.SimDisk, std.sys.SimFs, FakeWorld, Target.Settle } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Settle } {
         let sweep = std.sim.sim_fs_cut_sweep()?
         assert sweep.baseline() && sweep.edges() > 0
         assert sweep.first_bad() == (0, false)
@@ -383,7 +383,7 @@ test "settle survives a power cut at any write" {
 }
 
 test "clear survives a power cut at any write" {
-    provide { std.sim.SimDisk, std.sys.SimFs, FakeWorld, Target.Clear } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Clear } {
         let sweep = std.sim.sim_fs_cut_sweep()?
         assert sweep.baseline() && sweep.edges() > 0
         assert sweep.first_bad() == (0, false)
@@ -508,7 +508,7 @@ test "a wait can be cleared to take a new deadline, or settled to skip it" {
 }
 
 /// Starts a step and fails inside it.
-priv fn break_off(name: str) needs { std.sys.Fs } fails { Halt, Outage } {
+priv fn break_off(name: str) needs { std.sys.Fs, std.sys.Clock } fails { Halt, Outage } {
     let l = rise("/journal", "run")?
     defer Life.rest(move l)?
     let _ = step(mut l, name, .Once) { => if true { fail Outage.TimedOut }; 1u64 }?

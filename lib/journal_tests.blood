@@ -1,7 +1,7 @@
 namespace strigoi
 
 /// Three results of a size that makes each write straddle a sector.
-priv fn fill() needs { std.sys.Fs } fails { Halt } {
+priv fn fill() needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
     let l = rise("/journal", "run")?
     defer Life.rest(move l)?
     for n in ["a", "b", "c"] { let _ = step(mut l, n, .Once) { => std.text.repeat(n, 700) }? }
@@ -14,7 +14,7 @@ priv fn log_path() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 test "a torn write at the end is cut off, and what was acknowledged stays" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         fill()?
         let log = log_path()?
         let good = std.sys.Fs.read(log)?
@@ -30,7 +30,7 @@ test "a torn write at the end is cut off, and what was acknowledged stays" {
 }
 
 test "damage to what was acknowledged is refused, and left as it was" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         fill()?
         let log = log_path()?
         let bad = std.sys.Fs.read(log)?
@@ -42,7 +42,7 @@ test "damage to what was acknowledged is refused, and left as it was" {
 }
 
 test "without a tail record, a torn log is refused rather than guessed at" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         fill()?
         let log = log_path()?
         let torn = std.sys.Fs.read(log)?
@@ -55,7 +55,7 @@ test "without a tail record, a torn log is refused rather than guessed at" {
 }
 
 test "a log shorter than what was acknowledged is refused" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         fill()?
         let log = log_path()?
         let whole = std.sys.Fs.read(log)?
@@ -66,7 +66,7 @@ test "a log shorter than what was acknowledged is refused" {
 }
 
 test "a half-written mark is ignored" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         fill()?
         let mark = std.sys.Fs.read("/journal/strigoi.tail")?
         assert mark.len() == SECTOR
@@ -78,7 +78,7 @@ test "a half-written mark is ignored" {
 }
 
 test "a result that a later life has seen survives a second crash" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         assert record("one", "x", 1)? == 1
         let mark = std.sys.Fs.read("/journal/strigoi.tail")?
         assert record("two", "x", 2)? == 2
@@ -96,7 +96,7 @@ test "a result that a later life has seen survives a second crash" {
 }
 
 test "a journal too big for one log keeps every result" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         let first = log_after_big_steps()?
         assert first != log_path()?
         let l = rise("/journal", "big")?
@@ -109,7 +109,7 @@ test "a journal too big for one log keeps every result" {
 }
 
 /// Ten steps of a megabyte each. Returns the log's path after the first.
-priv fn log_after_big_steps() -> str needs { std.sys.Fs } fails { Halt, std.sys.IoError } {
+priv fn log_after_big_steps() -> str needs { std.sys.Fs, std.sys.Clock } fails { Halt, std.sys.IoError } {
     let l = rise("/journal", "big")?
     defer Life.rest(move l)?
     let first = ""

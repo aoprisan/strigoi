@@ -15,7 +15,7 @@ priv fn tells(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails {
 priv fn lost() -> bool fails { strigoi.Halt } { fail .Unknown("lost") }
 
 /// One run with a finished and an unfinished step.
-priv fn stuck_run() needs { std.sys.Fs } fails { strigoi.Halt } {
+priv fn stuck_run() needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt } {
     let l = strigoi.rise("/j", "boiler")?
     defer strigoi.Life.rest(move l)?
     let _ = strigoi.step(mut l, "ask", .Once) { => 1u64 }?
@@ -43,7 +43,7 @@ test "tend a stuck run" {
         assert tells(["steps", "/j", "--run", "boiler"])? == "1. ask: done\n2. heat: started, no result\n"
         assert tells(["bury", "/j", "boiler"])? == "error: 'heat' has no result yet: settle or clear it first"
         assert tells(["settle", "/j", "heat", "{oops", "--run", "boiler"])? == "error: not JSON: {oops"
-        assert tells(["settle", "/j", "ask", "2", "--run", "boiler"])? == "error: 'ask' recorded its own result, which stays"
+        assert tells(["settle", "/j", "ask", "2", "--run", "boiler"])? == "error: 'ask' has its result, which stays"
         assert tells(["settle", "/j", "heat", "70", "--run", "boiler"])? == "heat: settled as 70\n"
         assert tells(["steps", "/j", "--run", "boiler"])? == "1. ask: done\n2. heat: settled by hand\n"
         assert settled_heat()? == 70
@@ -54,11 +54,48 @@ test "tend a stuck run" {
     }
 }
 
-priv fn settled_heat() -> u64 needs { std.sys.Fs } fails { strigoi.Halt } {
+priv fn settled_heat() -> u64 needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt } {
     let l = strigoi.rise("/j", "boiler")?
     defer strigoi.Life.rest(move l)?
     let _ = strigoi.step(mut l, "ask", .Once) { => 0u64 }?
     strigoi.step(mut l, "heat", .Once) { => 0u64 }?
+}
+
+/// A run that asks, and gives up when the answer is no.
+priv fn asking_run() needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt } {
+    let l = strigoi.rise("/j", "kiln")?
+    defer strigoi.Life.rest(move l)?
+    let _ = strigoi.step(mut l, "book", .Once) { => std.sys.Clock.sleep(std.time.seconds(5)); 1u64 }?
+    if !strigoi.omen<bool>(mut l, "fire", "Light it?")? {
+        strigoi.unwind(mut l) { l, name =>
+            strigoi.undo(mut l, name, .Once) { _n: u64 => () }?
+            true
+        }?
+    }
+}
+
+test "answer an omen and read the chronicle" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_000_000_000))
+        let start = std.time.format_rfc3339(std.sys.Clock.wall())
+        std.sys.Clock.Test.advance(std.time.millis(250))
+        assert (try asking_run()) == .Err(.Awaiting("fire"))
+        std.sys.Clock.Test.advance(std.time.seconds(600))
+        assert tells(["runs", "/j"])? == "kiln: 2 steps, waiting for 1 answer\n"
+        assert tells(["steps", "/j", "--run", "kiln"])? == "1. book: done\n2. fire: waiting for an answer: Light it?\n"
+        let told = tells(["chronicle", "/j", "--run", "kiln"])?
+        assert told.starts_with("$start  1. book: done, took 5 s\n")
+        assert told.contains("  2. fire: waiting for an answer: Light it?, 10 min ago\n")
+        assert tells(["settle", "/j", "fire", "true", "--run", "kiln"])? == "error: 'fire' waits for an answer: use 'answer'"
+        assert tells(["answer", "/j", "fire", "no", "--run", "kiln"])? == "error: not JSON: no"
+        assert tells(["answer", "/j", "fire", "false", "--run", "kiln"])? == "fire: answered false\n"
+        assert tells(["answer", "/j", "fire", "true", "--run", "kiln"])? == "error: 'fire' has its result, which stays"
+        asking_run()?
+        assert tells(["runs", "/j"])? == "kiln: 3 steps, undone\n"
+        assert tells(["clear", "/j", "undo book", "--run", "kiln"])? == "undo book: cleared, it will run again\n"
+        assert tells(["runs", "/j"])? == "kiln: 2 steps, abandoned but not all undone\n"
+        assert tells(["bury", "/j", "kiln"])?.starts_with("error: 'kiln' was given up")
+    }
 }
 
 test "tend a stuck actor" {
