@@ -23,8 +23,15 @@ pub enum Halt {
     Diverged(str)
     /// The run has no step of this name, so there is nothing to settle or clear.
     Unknown(str)
-    /// The step recorded its own result, which `settle` won't overwrite.
+    /// The step recorded its own result, which `settle` won't overwrite. Or the run said
+    /// [[strigoi.Life.amen]], and this step would be new.
     Finished(str)
+    /// The step is an omen that nobody has answered yet: see [[strigoi.omen]].
+    Awaiting(str)
+    /// The run was given up with [[strigoi.unwind]], so it starts no new steps.
+    Abandoned(str)
+    /// The journal is encrypted and this isn't its key, or a key was given and it isn't encrypted.
+    Sealed
     /// [[strigoi.haunt]] has used up every try, in this life or earlier ones.
     Spent(str)
     /// The journal could not be read or written.
@@ -36,7 +43,9 @@ pub enum Halt {
 pub enum State {
     /// It started, and nothing says how it ended: it failed, was cut off, or is in doubt.
     Started
-    /// It recorded its own result.
+    /// It is an omen waiting for an answer.
+    Awaiting
+    /// It recorded its own result, or its omen was answered.
     Done
     /// Someone recorded its result with [[strigoi.Life.settle]].
     Settled
@@ -50,6 +59,43 @@ pub struct Trace {
     pub state: State
 }
 
+/// All that is recorded about a step but its result: see [[strigoi.Life.chronicle]].
+@derive(Eq, Show)
+pub struct Deed {
+    pub name: str
+    pub at: u64
+    pub state: State
+    /// When it first started. `.None` if a version before 0.4 recorded it.
+    pub began: Option<std.time.Timestamp>
+    /// When its result was recorded.
+    pub ended: Option<std.time.Timestamp>
+    /// How often [[strigoi.haunt]] tried. 0 for any other step.
+    pub tries: u64
+    /// The question, if it is an omen.
+    pub asks: Option<str>
+    /// When the omen stops waiting: see [[strigoi.omen_until]].
+    pub expires: Option<std.time.Timestamp>
+    /// Whether it is a [[strigoi.sleep_until]].
+    pub waits: bool
+    /// Whether it is a [[strigoi.child]], whose steps follow it.
+    pub brood: bool
+}
+
+/// Whether a run is still going.
+@derive(Copy, Eq, Show)
+pub enum Fate {
+    Open
+    /// [[strigoi.unwind]] began, but hasn't undone everything yet.
+    Abandoned
+    /// Everything there was to undo is undone.
+    Undone
+    /// It said [[strigoi.Life.amen]].
+    Finished
+}
+
+/// Not a name anyone gives a step. It holds what is recorded about the run as a whole.
+const RUN_MARK: str = "\0"
+
 /// One process's hold on a run: opened by [[strigoi.rise]], closed by [[strigoi.Life.rest]].
 pub linear struct Life {
     priv db: Journal
@@ -62,25 +108,50 @@ pub linear struct Life {
     priv at: u64
     /// Entries that go to disk with the next write.
     priv dues: Vec<kv.Entry>
+    /// How many places the run had used when it was abandoned, or `.None` while it goes on.
+    priv over: Option<u64>
+    /// Whether the run said amen.
+    priv closed: bool
+    /// What the names of new steps start with: the children we are in, each with a slash.
+    priv within: str
 }
 
 /// Opens the journal in `dir` for `run`. The directory is locked until the life rests, so a
 /// second process fails with `Halt.Store(.Locked)`.
 pub fn rise(dir: str, run: str) -> Life needs { std.sys.Fs } fails { Halt } {
-    let db = open_journal(dir)?
-    errdefer { let _ = try close_journal(move db) }
-    let root = run_root(run)
-    let past = past_of(db, root)?
-    Life { db, root, seen: Set.new(), past, at: 0, dues: [] }
+    rise_in(open_journal(dir)?, run)?
+}
+
+/// Like [[strigoi.rise]], for a journal whose values are encrypted with `key`. A journal is encrypted
+/// from its first use or not at all: anything else fails with `Halt.Sealed`.
+///
+/// Run ids, step names and actor names stay readable, and so do sizes and the number of steps.
+pub fn rise_sealed(dir: str, run: str, key: Key) -> Life needs { std.sys.Fs, std.sys.Random } fails { Halt } {
+    rise_in(open_sealed_journal(dir, key)?, run)?
+}
+
+priv fn rise_in(move db: Journal, run: str) -> Life needs { std.sys.Fs } fails { Halt } {
+    let l = idle_life(move db)
+    errdefer { let _ = try Life.rest(move l) }
+    enter(mut l, run_root(run))?
+    l
+}
+
+/// A life that isn't in any run yet.
+priv fn idle_life(move db: Journal) -> Life {
+    Life { db, root: [], seen: Set.new(), past: Map.new(), at: 0, dues: [], over: .None, closed: false, within: "" }
 }
 
 /// Points a life at the run whose keys start with `root`, as if it had just risen.
 priv fn enter(mut l: Life, move root: Vec<u8>) needs { std.sys.Fs } fails { Halt } {
     l.past = past_of(l.db, root)?
+    l.over = read_over(mut l.db, root)?
+    l.closed = read_journal(mut l.db, key_of(root, RUN_MARK, "finished"))?.is_some()
     l.root = move root
     l.seen = Set.new()
     l.at = 0
     l.dues = []
+    l.within = ""
 }
 
 /// Writes `batch` as a whole, along with what the life still owes.
@@ -113,17 +184,17 @@ pub fn Life.rest(move l: Life) needs { std.sys.Fs } fails { Halt } {
 ///
 /// Errors raised by `op` pass through unchanged. Catch them with a block, `try { step(..)? } catch
 /// { .. }`: the short form `try step(..)` takes one error type, and `op`'s comes on top of `Halt`.
-pub fn step<T: std.Json>(mut l: Life, name: str, policy: Policy, op: () -> T fails E) -> T needs { std.sys.Fs } fails { Halt, E } {
-    let at = l.claim(name)?
-    match l.lookup(name, "done")? {
-        .Some(raw) => return std.json.decode_bytes<T>(raw) catch { _ => fail Halt.Corrupt(name.clone()) }
+pub fn step<T: std.Json>(mut l: Life, name: str, policy: Policy, op: () -> T fails E) -> T needs { std.sys.Fs, std.sys.Clock } fails { Halt, E } {
+    let full = "${l.within}$name"
+    let at = l.claim(full)?
+    match l.lookup(full, "done")? {
+        .Some(raw) => return std.json.decode_bytes<T>(raw) catch { _ => fail Halt.Corrupt(full.clone()) }
         .None => {}
     }
-    if policy == .Once && l.lookup(name, "started")?.is_some() { fail Halt.InDoubt(name.clone()) }
-    l.begin(name, at)?
+    if policy == .Once && l.lookup(full, "started")?.is_some() { fail Halt.InDoubt(full.clone()) }
+    l.begin(full, at)?
     let value = op()?
-    let text = std.json.encode(value)
-    l.mark(name, "done", std.bytes.of_str(text))?
+    l.finish(full, std.json.encode(value))?
     value
 }
 
@@ -144,26 +215,27 @@ pub struct Haunting {
 /// When the last try fails, you get its error. Later lives halt as `Spent` without trying, until
 /// someone clears or settles the step.
 pub fn haunt<T: std.Json, F>(mut l: Life, name: str, how: Haunting, op: () -> Result<T, F>) -> Result<T, F> needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
-    let at = l.claim(name)?
-    match l.lookup(name, "done")? {
-        .Some(raw) => return .Ok(std.json.decode_bytes<T>(raw) catch { _ => fail Halt.Corrupt(name.clone()) })
+    let full = "${l.within}$name"
+    let at = l.claim(full)?
+    match l.lookup(full, "done")? {
+        .Some(raw) => return .Ok(std.json.decode_bytes<T>(raw) catch { _ => fail Halt.Corrupt(full.clone()) })
         .None => {}
     }
-    let tried: u64 = match l.lookup(name, "tries")? {
-        .Some(raw) => std.json.decode_bytes<u64>(raw) catch { _ => fail Halt.Corrupt(name.clone()) }
+    let tried: u64 = match l.lookup(full, "tries")? {
+        .Some(raw) => std.json.decode_bytes<u64>(raw) catch { _ => fail Halt.Corrupt(full.clone()) }
         .None => 0
     }
-    if tried >= how.tries { fail Halt.Spent(name.clone()) }
+    if tried >= how.tries { fail Halt.Spent(full.clone()) }
     let pause = how.pause
     while true {
         tried += 1
         let batch = kv.WriteBatch.new()
-        batch.put(key_of(l.root, name, "started"), place_bytes(at))
-        batch.put(key_of(l.root, name, "tries"), std.bytes.of_str(std.json.encode(tried)))
+        if tried == 1 { batch.put(key_of(l.root, full, "started"), start_bytes(at, std.sys.Clock.wall())) }
+        batch.put(key_of(l.root, full, "tries"), std.bytes.of_str(std.json.encode(tried)))
         l.write(mut batch)?
         match move op() {
             .Ok(value) => {
-                l.mark(name, "done", std.bytes.of_str(std.json.encode(value)))?
+                l.finish(full, std.json.encode(value))?
                 return .Ok(value)
             }
             .Err(e) => if tried >= how.tries { return .Err(e) }
@@ -171,7 +243,7 @@ pub fn haunt<T: std.Json, F>(mut l: Life, name: str, how: Haunting, op: () -> Re
         std.sys.Clock.sleep(pause)
         pause = if pause.ns < how.longest.ns / 2 { std.time.Duration { ns: pause.ns * 2 } } else { how.longest }
     }
-    fail Halt.Spent(name.clone())
+    fail Halt.Spent(full.clone())
 }
 
 /// Waits until `deadline`, as a step called `name`. The first life to get here records its deadline;
@@ -183,20 +255,153 @@ pub fn haunt<T: std.Json, F>(mut l: Life, name: str, how: Haunting, op: () -> Re
 /// It follows the wall clock, since a monotonic clock doesn't survive a reboot. It wakes at least
 /// once a minute to read the clock again, so it notices a clock change or a suspend.
 pub fn sleep_until(mut l: Life, name: str, deadline: std.time.Timestamp) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
-    let at = l.claim(name)?
-    if l.lookup(name, "done")?.is_some() { return }
-    let until = match l.lookup(name, "until")? {
-        .Some(raw) => std.json.decode_bytes<i64>(raw) catch { _ => fail Halt.Corrupt(name.clone()) }
+    let full = "${l.within}$name"
+    let at = l.claim(full)?
+    if l.lookup(full, "done")?.is_some() { return }
+    let until = match l.lookup(full, "until")? {
+        .Some(raw) => std.json.decode_bytes<i64>(raw) catch { _ => fail Halt.Corrupt(full.clone()) }
         .None => {
             let batch = kv.WriteBatch.new()
-            batch.put(key_of(l.root, name, "started"), place_bytes(at))
-            batch.put(key_of(l.root, name, "until"), std.bytes.of_str(std.json.encode(deadline.ns)))
+            batch.put(key_of(l.root, full, "started"), start_bytes(at, std.sys.Clock.wall()))
+            batch.put(key_of(l.root, full, "until"), std.bytes.of_str(std.json.encode(deadline.ns)))
             l.write(mut batch)?
             deadline.ns
         }
     }
     while std.sys.Clock.wall().ns < until { doze(until) }
-    l.mark(name, "done", std.bytes.of_str(std.json.encode(until)))?
+    l.finish(full, std.json.encode(until))?
+}
+
+/// A step that only someone outside can finish: asks `question`, and returns the answer once there is
+/// one. Until then it halts as `Awaiting`. The question is on disk when it does.
+///
+/// Nobody can answer while this process holds the journal. So let the halt end the process, have
+/// someone [[strigoi.Life.answer]], and start again.
+pub fn omen<T: std.Json>(mut l: Life, name: str, question: str) -> T needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let full = "${l.within}$name"
+    if l.ask(full, question, .None)? is .Some(raw) {
+        return std.json.decode_bytes<T>(raw) catch { _ => fail Halt.Corrupt(full.clone()) }
+    }
+    fail Halt.Awaiting(full)
+}
+
+/// Like [[strigoi.omen]], but it doesn't wait for ever: once `deadline` has passed without an answer,
+/// `default` becomes the answer. The first deadline counts, whatever a later life asks for.
+///
+/// Nothing wakes the run by itself. It takes the default when it is next started after the deadline.
+/// Until that happens, a late answer still counts.
+pub fn omen_until<T: std.Json>(mut l: Life, name: str, question: str, deadline: std.time.Timestamp, default: T) -> T needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let full = "${l.within}$name"
+    if l.ask(full, question, .Some(deadline))? is .Some(raw) {
+        return std.json.decode_bytes<T>(raw) catch { _ => fail Halt.Corrupt(full.clone()) }
+    }
+    let raw = l.lookup(full, "expires")? ?? { fail Halt.Corrupt(full) }
+    let until = time_from(raw) ?? { fail Halt.Corrupt(full) }
+    if std.sys.Clock.wall().ns < until.ns { fail Halt.Awaiting(full) }
+    let text = std.json.encode(default)
+    l.finish(full, text)?
+    // As a later life will read it.
+    std.json.decode<T>(text) catch { _ => fail Halt.Corrupt(full.clone()) }
+}
+
+/// Claims the omen `name` and returns its answer, or puts the question on disk.
+priv fn Life.ask(mut l: Life, name: str, question: str, deadline: Option<std.time.Timestamp>) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let at = l.claim(name)?
+    if l.lookup(name, "done")? is .Some(raw) { return .Some(raw) }
+    let batch = kv.WriteBatch.new()
+    if l.lookup(name, "omen")?.is_none() {
+        // It was another kind of step before, and that one never finished.
+        if l.lookup(name, "started")?.is_some() { fail Halt.InDoubt(name.clone()) }
+        batch.put(key_of(l.root, name, "started"), start_bytes(at, std.sys.Clock.wall()))
+        batch.put(key_of(l.root, name, "omen"), std.bytes.of_str(question))
+    }
+    if deadline is .Some(t) && l.lookup(name, "expires")?.is_none() { batch.put(key_of(l.root, name, "expires"), time_bytes(t)) }
+    if !batch.is_empty() { l.write(mut batch)? }
+    .None
+}
+
+/// Runs `body` as a part of this run with a name of its own. Its steps are recorded as `NAME/STEP`,
+/// so the same function can be used several times in one run.
+///
+/// Its result is recorded like a step's. Once it is there, `body` isn't entered again, so its code
+/// may change freely. Until then, a later life enters it again and skips the steps that are done.
+///
+/// Anything outside, such as `settle`, `undo` or the sexton, uses the full name.
+pub fn child<T: std.Json>(mut l: Life, name: str, body: (mut Life) -> T fails E) -> T needs { std.sys.Fs, std.sys.Clock } fails { Halt, E } {
+    let full = "${l.within}$name"
+    let begun = l.lookup(full, "brood")?.is_some()
+    let at = l.claim_as(full, begun)?
+    if l.lookup(full, "done")? is .Some(raw) {
+        // Its steps keep their places.
+        for t in l.steps()? { if t.name.starts_with("$full/") && t.at >= l.at { l.at = t.at + 1 } }
+        return std.json.decode_bytes<T>(raw) catch { _ => fail Halt.Corrupt(full.clone()) }
+    }
+    if !begun {
+        if l.lookup(full, "started")?.is_some() { fail Halt.InDoubt(full) }
+        let batch = kv.WriteBatch.new()
+        batch.put(key_of(l.root, full, "started"), start_bytes(at, std.sys.Clock.wall()))
+        batch.put(key_of(l.root, full, "brood"), [])
+        l.write(mut batch)?
+    }
+    let outside = l.within.clone()
+    l.within = "$full/"
+    let value = {
+        defer l.within = outside
+        body(mut l)?
+    }
+    // While the run is only half undone, a later life must get back in here.
+    if l.fate()? != .Abandoned { l.finish(full, std.json.encode(value))? }
+    value
+}
+
+/// Whether this run should take the new way from here on. Use it to change the steps of a run while
+/// old ones are unfinished:
+///
+/// ```
+/// if l.molt("weigh first")? { let _ = strigoi.step(mut l, "weigh", .Retry) { => weigh() }? }
+/// ```
+///
+/// It returns false if an earlier life already recorded a step at this place or beyond, since the
+/// old steps must then come back as they were. Otherwise it returns true, and does so in every later
+/// life. To drop a step, run it only if `molt` returns false. Each change needs a name of its own.
+/// Remove the check once no run from before the change is left.
+pub fn Life.molt(mut l: Life, change: str) -> bool needs { std.sys.Fs } fails { Halt } {
+    // With the place, so that in a loop each round decides for itself.
+    let field = "molt ${l.at} $change"
+    if l.lookup(RUN_MARK, field)?.is_some() { return true }
+    if l.over.is_some() || l.closed { return false }
+    for t in l.steps()? { if t.at >= l.at { return false } }
+    // On disk together with the next step, or not at all: without one, nothing depends on it.
+    l.dues.push(kv.Entry { key: key_of(l.root, RUN_MARK, field), value: [] })
+    true
+}
+
+/// Says that the run is finished. From then on it starts no new step, and [[strigoi.Crypt.autumn]]
+/// may bury it. Nothing else shows that a run is finished: one whose steps are all done may just
+/// have been interrupted before the next. So say it last. Saying it again does nothing.
+///
+/// Fails with `Halt.InDoubt` or `Halt.Awaiting` if a step has no result.
+pub fn Life.amen(mut l: Life) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    match l.fate()? {
+        .Finished | .Undone => return
+        .Abandoned => fail Halt.Abandoned("amen")
+        .Open => {}
+    }
+    for d in l.chronicle()? {
+        if d.state == .Started { fail Halt.InDoubt(d.name.clone()) }
+        if d.state == .Awaiting { fail Halt.Awaiting(d.name.clone()) }
+    }
+    l.mark(RUN_MARK, "finished", time_bytes(std.sys.Clock.wall()))?
+    l.closed = true
+}
+
+/// Answers an [[strigoi.omen]]. The value must encode as the type the omen returns. An answer stands:
+/// the run may have acted on it, so a second one fails with `Halt.Finished`.
+pub fn Life.answer<T: std.Json>(mut l: Life, name: str, value: T) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    if l.lookup(name, "omen")?.is_none() { fail Halt.Unknown(name.clone()) }
+    if l.lookup(name, "done")?.is_some() { fail Halt.Finished(name.clone()) }
+    if l.over.is_some() { fail Halt.Abandoned(name.clone()) }
+    l.finish(name, std.json.encode(value))?
 }
 
 /// Sleeps towards `until` for at most a minute, since the wall clock may change meanwhile.
@@ -206,18 +411,103 @@ priv fn doze(until: i64) needs { std.sys.Clock } {
     if left.ns > 0 { std.sys.Clock.sleep(if left.ns < minute.ns { left } else { minute }) }
 }
 
+/// Gives the run up and undoes its finished steps, the last one first.
+///
+/// The decision is on disk before anything is undone. From then on the run starts no new step: any
+/// life that tries halts as `Abandoned`. Finished steps still return their results, so a later life
+/// gets back here if the code branches on recorded results. If it doesn't, check
+/// [[strigoi.Life.fate]] first thing after `rise`.
+///
+/// `each` gets the name of a finished step and should [[strigoi.undo]] it. It returns true if that is
+/// done or the step needs no undoing, and false for a name it doesn't know, which fails with
+/// `Halt.Unknown`. It isn't asked about waits, omens and children, but it is about a child's steps, by
+/// their full names. It may be asked again in a later life.
+///
+/// A step that started but has no result stops the unwinding with `Halt.InDoubt`, since nobody knows
+/// if there is something to undo. Settle it if it took effect, clear it if it didn't.
+pub fn unwind(mut l: Life, each: (mut Life, str) -> bool fails E) needs { std.sys.Fs, std.sys.Clock } fails { Halt, E } {
+    if l.fate()? == .Undone { return }
+    let count = l.abandon()?
+    // The names from here on are full names, even inside a child.
+    let outside = l.within.clone()
+    l.within = ""
+    defer l.within = outside
+    let deeds = l.chronicle()?
+    let i = deeds.len()
+    while i > 0 {
+        i -= 1
+        let d = deeds[i].clone()
+        if d.at >= count || d.asks.is_some() || d.waits || d.brood { continue }
+        if d.state == .Started { fail Halt.InDoubt(d.name) }
+        if l.lookup(undo_name(d.name), "done")?.is_some() { continue }
+        if !each(mut l, d.name)? { fail Halt.Unknown(d.name) }
+    }
+    l.mark(RUN_MARK, "undone", time_bytes(std.sys.Clock.wall()))?
+}
+
+/// Undoes the step `name` by running `op` with its recorded result. Call it from
+/// [[strigoi.unwind]].
+///
+/// The undo is a step of its own, called `undo NAME`, with the same promises as [[strigoi.step]]. If
+/// it is in doubt, settle or clear it by that name. `l.key("undo NAME")` is its idempotency key.
+pub fn undo<T: std.Json>(mut l: Life, name: str, policy: Policy, op: (T) -> () fails E) needs { std.sys.Fs, std.sys.Clock } fails { Halt, E } {
+    let count = l.over ?? { fail Halt.Unknown(name.clone()) }
+    let mark = undo_name(name)
+    if l.lookup(mark, "done")?.is_some() { return }
+    let place = l.place_of(name)? ?? { fail Halt.Unknown(name.clone()) }
+    if place >= count { fail Halt.Unknown(name.clone()) }
+    let raw = l.lookup(name, "done")? ?? { fail Halt.InDoubt(name.clone()) }
+    let value = std.json.decode_bytes<T>(raw) catch { _ => fail Halt.Corrupt(name.clone()) }
+    if policy == .Once && l.lookup(mark, "started")?.is_some() { fail Halt.InDoubt(mark) }
+    let at = count
+    for t in l.steps()? { if t.at >= at { at = t.at + 1 } }
+    l.begin(mark, at)?
+    op(value)?
+    l.finish(mark, "true")?
+}
+
+/// Whether the run is open, being undone or all undone.
+pub fn Life.fate(mut l: Life) -> Fate needs { std.sys.Fs } fails { Halt } {
+    if l.over.is_none() { return if l.closed { .Finished } else { .Open } }
+    if l.lookup(RUN_MARK, "undone")?.is_some() { .Undone } else { .Abandoned }
+}
+
+/// Records the decision, unless an earlier life did. Returns how many places the run had used.
+priv fn Life.abandon(mut l: Life) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    if l.over is .Some(count) { return count }
+    let traces = l.steps()?
+    let count: u64 = 0
+    for t in traces {
+        for other in traces { if other.name == undo_name(t.name) { fail Halt.Reused(other.name.clone()) } }
+        if t.at >= count { count = t.at + 1 }
+    }
+    l.mark(RUN_MARK, "abandoned", start_bytes(count, std.sys.Clock.wall()))?
+    l.over = .Some(count)
+    count
+}
+
+/// How many places a run had used when it was abandoned, or `.None` if it wasn't.
+priv fn read_over(mut db: Journal, root: [u8]) -> Option<u64> needs { std.sys.Fs } fails { Halt } {
+    let .Some(raw) = read_journal(mut db, key_of(root, RUN_MARK, "abandoned"))? else { return .None }
+    .Some(place_from(raw) ?? { fail Halt.Corrupt("") })
+}
+
+priv fn undo_name(name: str) -> str { "undo $name" }
+
 /// Records `value` as the result of a step that started but never finished, once someone has found
 /// out what really happened. A later life then returns it without running the step. The value must
 /// encode as the type the step returns; settle again to correct it.
-pub fn Life.settle<T: std.Json>(mut l: Life, name: str, value: T) needs { std.sys.Fs } fails { Halt } {
+pub fn Life.settle<T: std.Json>(mut l: Life, name: str, value: T) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
     match l.state_of(name)? {
         .None => fail Halt.Unknown(name.clone())
         .Some(.Done) => fail Halt.Finished(name.clone())
+        .Some(.Awaiting) => fail Halt.Awaiting(name.clone())
         .Some(_) => {}
     }
     let batch = kv.WriteBatch.new()
     batch.put(key_of(l.root, name, "done"), std.bytes.of_str(std.json.encode(value)))
     batch.put(key_of(l.root, name, "settled"), [])
+    batch.put(key_of(l.root, name, "ended"), time_bytes(std.sys.Clock.wall()))
     l.write(mut batch)?
 }
 
@@ -232,14 +522,18 @@ pub fn Life.clear(mut l: Life, name: str) needs { std.sys.Fs } fails { Halt } {
     push_part(mut prefix, name)
     let batch = kv.WriteBatch.new()
     forget(l.db, mut batch, prefix)?
+    // Whatever it was has to happen again, so the run isn't over.
+    batch.delete(key_of(l.root, RUN_MARK, "undone"))
+    batch.delete(key_of(l.root, RUN_MARK, "finished"))
     l.write(mut batch)?
+    l.closed = false
 }
 
 /// An idempotency key to send with a step's request, so the other side can drop a repeat. It is 64
 /// hex digits and depends only on the run id and the step name: the same in every life, and after
 /// `clear`. Two journals that share a run id share keys, so make run ids unique.
 pub fn Life.key(l: Life, name: str) -> str {
-    std.enc.hex_32(std.crypto.sha256(key_of(l.root, name, "key")))
+    std.enc.hex_32(std.crypto.sha256(key_of(l.root, "${l.within}$name", "key")))
 }
 
 /// The run's recorded steps, in the order they were first reached.
@@ -247,10 +541,23 @@ pub fn Life.steps(l: Life) -> Vec<Trace> needs { std.sys.Fs } fails { Halt } {
     read_traces(l.db, l.root)?
 }
 
+/// The same steps with their times, tries and questions. The times come from the wall clock. They
+/// are for people to read, and nothing depends on them.
+pub fn Life.chronicle(l: Life) -> Vec<Deed> needs { std.sys.Fs } fails { Halt } {
+    read_deeds(l.db, l.root)?
+}
+
 /// Takes `name` for this life and returns its place in the run. It stays taken even if the step
 /// then fails.
-priv fn Life.claim(mut l: Life, name: str) -> u64 needs { std.sys.Fs } fails { Halt } {
+priv fn Life.claim(mut l: Life, name: str) -> u64 needs { std.sys.Fs } fails { Halt } { l.claim_as(name, false)? }
+
+/// `known` is for a child that began: a later life goes back into it even when the run is given up,
+/// or it might never get back to the unwinding.
+priv fn Life.claim_as(mut l: Life, name: str, known: bool) -> u64 needs { std.sys.Fs } fails { Halt } {
     if l.seen.contains(name) { fail Halt.Reused(name.clone()) }
+    if !known && (l.over.is_some() || l.closed) && l.lookup(name, "done")?.is_none() {
+        fail if l.over.is_some() { Halt.Abandoned(name.clone()) } else { Halt.Finished(name.clone()) }
+    }
     let at = l.at
     if l.past.get_view(at) is .Some(before) && before != name { fail Halt.Diverged(name.clone()) }
     if l.place_of(name)? is .Some(before) && before != at { fail Halt.Diverged(name.clone()) }
@@ -259,8 +566,21 @@ priv fn Life.claim(mut l: Life, name: str) -> u64 needs { std.sys.Fs } fails { H
     at
 }
 
-priv fn Life.begin(mut l: Life, name: str, at: u64) needs { std.sys.Fs } fails { Halt } {
-    l.mark(name, "started", place_bytes(at))?
+/// The start is on disk when this returns. An earlier life's start stands, with its time.
+priv fn Life.begin(mut l: Life, name: str, at: u64) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    if l.lookup(name, "started")?.is_none() {
+        l.mark(name, "started", start_bytes(at, std.sys.Clock.wall()))?
+    } else if !l.dues.is_empty() {
+        l.write(mut kv.WriteBatch.new())?
+    }
+}
+
+/// The result is on disk when this returns.
+priv fn Life.finish(mut l: Life, name: str, json: str) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let batch = kv.WriteBatch.new()
+    batch.put(key_of(l.root, name, "done"), std.bytes.of_str(json))
+    batch.put(key_of(l.root, name, "ended"), time_bytes(std.sys.Clock.wall()))
+    l.write(mut batch)?
 }
 
 priv fn Life.place_of(mut l: Life, name: str) -> Option<u64> needs { std.sys.Fs } fails { Halt } {
@@ -272,6 +592,7 @@ priv fn Life.state_of(mut l: Life, name: str) -> Option<State> needs { std.sys.F
     if l.lookup(name, "started")?.is_none() { return .None }
     if l.lookup(name, "settled")?.is_some() { return .Some(.Settled) }
     if l.lookup(name, "done")?.is_some() { return .Some(.Done) }
+    if l.lookup(name, "omen")?.is_some() { return .Some(.Awaiting) }
     .Some(.Started)
 }
 
@@ -286,29 +607,68 @@ priv fn place_from(raw: [u8]) -> Option<u64> {
     r.u64_be()
 }
 
+/// A place and the time, as a step's "started" holds them. Before 0.4 it held only the place.
+priv fn start_bytes(at: u64, now: std.time.Timestamp) -> Vec<u8> {
+    let out = place_bytes(at)
+    out.append_move(time_bytes(now))
+    out
+}
+
+priv fn time_bytes(t: std.time.Timestamp) -> Vec<u8> { place_bytes(t.ns.to_u64()) }
+
+priv fn time_from(raw: [u8]) -> Option<std.time.Timestamp> {
+    let ns = place_from(raw)?
+    .Some(std.time.Timestamp { ns: ns.to_i64() })
+}
+
 priv fn read_traces(db: Journal, root: [u8]) -> Vec<Trace> needs { std.sys.Fs } fails { Halt } {
-    let entries = scan_journal(db, root)?
     let out: Vec<Trace> = []
-    let done: Set<str> = Set.new()
-    let settled: Set<str> = Set.new()
-    for e in entries {
+    for d in read_deeds(db, root)? { out.push(Trace { name: d.name.clone(), at: d.at, state: d.state }) }
+    out
+}
+
+priv fn read_deeds(db: Journal, root: [u8]) -> Vec<Deed> needs { std.sys.Fs } fails { Halt } {
+    let all: Vec<Deed> = []
+    // A step's fields lie side by side, but not in an order to rely on.
+    let fields: Map<str, Vec<u8>> = Map.new()
+    let last: Option<str> = .None
+    for e in scan_journal(db, root)? {
         let r = std.bytes.Reader.new(e.key[root.len()..])
         let name = take_part(mut r) ?? { fail Halt.Corrupt("") }
         let field = take_part(mut r) ?? { fail Halt.Corrupt(name) }
-        if field == "started" {
-            let at = place_from(e.value) ?? { fail Halt.Corrupt(name) }
-            out.push(Trace { name, at, state: .Started })
-        } else if field == "done" {
-            let _ = done.insert(name)
-        } else if field == "settled" {
-            let _ = settled.insert(name)
+        if last is .Some(before) && before != name {
+            if deed_from(before, fields)? is .Some(d) { all.push(d) }
+            fields = Map.new()
         }
+        fields.insert(field, e.value.clone())
+        last = .Some(name)
     }
-    for t in mut out {
-        if settled.contains(t.name) { t.state = .Settled } else if done.contains(t.name) { t.state = .Done }
+    if last is .Some(name) && deed_from(name, fields)? is .Some(d) { all.push(d) }
+    all.sort_by_key { d => d.at }
+    all
+}
+
+/// `.None` if the step never started, as with what is recorded about the run itself.
+priv fn deed_from(name: str, fields: Map<str, Vec<u8>>) -> Option<Deed> fails { Halt } {
+    let .Some(start) = fields.lookup("started") else { return .None }
+    let at = place_from(start) ?? { fail Halt.Corrupt(name.clone()) }
+    let asks: Option<str> = match fields.lookup("omen") {
+        .Some(raw) => .Some(std.bytes.to_str(raw) catch { _ => fail Halt.Corrupt(name.clone()) })
+        .None => .None
     }
-    out.sort_by_key { t => t.at }
-    out
+    let tries: u64 = match fields.lookup("tries") {
+        .Some(raw) => std.json.decode_bytes<u64>(raw) catch { _ => fail Halt.Corrupt(name.clone()) }
+        .None => 0
+    }
+    let ended: Option<std.time.Timestamp> = match fields.lookup("ended") { .Some(raw) => time_from(raw), .None => .None }
+    .Some(Deed {
+        name: name.clone(), at, tries, ended, waits: fields.contains("until"), brood: fields.contains("brood")
+        expires: match fields.lookup("expires") { .Some(raw) => time_from(raw), .None => .None }
+        state: if fields.contains("settled") { .Settled } else if fields.contains("done") { .Done }
+            else if asks.is_some() { .Awaiting } else { .Started }
+        began: if start.len() >= 16 { time_from(start[8..]) } else { .None }
+        asks
+    })
 }
 
 priv fn take_part(mut r: std.bytes.Reader) -> Option<str> {

@@ -1,0 +1,287 @@
+namespace strigoi
+
+/// Three bookings, then an omen. A "no" gives the run up.
+priv fn trip() -> bool needs { std.sys.Fs, std.sys.Clock, World } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    for n in ["a", "b", "c"] { let _ = step(mut l, n, .Once) { => n.clone() }? }
+    let yes = omen<bool>(mut l, "go", "Shall we go?")?
+    if !yes { call_off(mut l)? }
+    yes
+}
+
+/// "b" needs no undoing.
+priv fn call_off(mut l: Life) needs { std.sys.Fs, std.sys.Clock, World } fails { Halt } {
+    unwind(mut l) { l, name =>
+        if name == "b" { return true }
+        if name != "a" && name != "c" { return false }
+        undo(mut l, name, .Retry) { was: str => if was == name { World.send() } }?
+        true
+    }?
+}
+
+priv fn answer(yes: bool) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    l.answer("go", yes)?
+}
+
+priv fn fate() -> Fate needs { std.sys.Fs } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    l.fate()?
+}
+
+priv fn deeds() -> Vec<Deed> needs { std.sys.Fs } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    l.chronicle()?
+}
+
+test "an omen waits for its answer, which stands" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        assert (try answer(true)) == .Err(.Unknown("go"))
+        assert (try trip()) == .Err(.Awaiting("go"))
+        assert (try trip()) == .Err(.Awaiting("go"))
+        assert (try settle("go", 1)) == .Err(.Awaiting("go"))
+        let asked = deeds()?[3].clone()
+        assert asked.state == .Awaiting && asked.asks == .Some("Shall we go?")
+        assert (try bury("run")) == .Err(.Awaiting("go"))
+        answer(true)?
+        assert (try answer(false)) == .Err(.Finished("go"))
+        assert (try settle("go", 1)) == .Err(.Finished("go"))
+        assert trip()? && trip()?
+        assert fate()? == .Open && World.sends() == 0
+    }
+}
+
+test "an omen won't take over an unfinished step" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        leave_in_doubt()?
+        let l = rise("/journal", "run")?
+        defer Life.rest(move l)?
+        assert (try omen<u64>(mut l, "send", "?")) == .Err(.InDoubt("send"))
+    }
+}
+
+test "unwind undoes finished steps, the last first, once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        let _ = try trip()
+        answer(false)?
+        assert !trip()?
+        assert fate()? == .Undone && World.sends() == 2
+        let names: Vec<str> = []
+        for t in traces()? { assert t.at == names.len(); names.push(t.name.clone()) }
+        assert names == ["a", "b", "c", "go", "undo c", "undo a"]
+        assert !trip()?
+        assert World.sends() == 2
+        // Clearing an undo makes it happen again.
+        clear("undo a")?
+        assert fate()? == .Abandoned
+        assert !trip()?
+        assert fate()? == .Undone && World.sends() == 3
+        assert bury("run")? == []
+    }
+}
+
+test "an abandoned run starts nothing new" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        let _ = try trip()
+        let l = rise("/journal", "run")?
+        defer Life.rest(move l)?
+        assert (try unwind(mut l) { _l, _n => false }) == .Err(.Unknown("c"))
+        assert l.fate()? == .Abandoned
+        for n in ["a", "b", "c"] { assert step(mut l, n, .Once) { => "again" }? == n }
+        assert (try omen<bool>(mut l, "go", "?")) == .Err(.Abandoned("go"))
+        assert (try step(mut l, "new", .Retry) { => 1u64 }) == .Err(.Abandoned("new"))
+        assert (try l.answer("go", true)) == .Err(.Abandoned("go"))
+        assert World.sends() == 0
+    }
+}
+
+test "a run given up with an open omen can be buried once it is undone" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        let _ = try trip()
+        assert (try give_up(false)) == .Err(.Unknown("c"))
+        assert (try bury("run")) == .Err(.Awaiting("go"))
+        give_up(true)?
+        assert World.sends() == 2
+        assert bury("run")? == []
+    }
+}
+
+priv fn give_up(knows: bool) needs { std.sys.Fs, std.sys.Clock, World } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    if knows { call_off(mut l)? } else { unwind(mut l) { _l, _n => false }? }
+}
+
+test "a step in doubt stops the unwinding until someone decides" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        walk(["a"])?
+        break_off_after_a()?
+        assert (try give_up(true)) == .Err(.InDoubt("c"))
+        assert World.sends() == 0
+        // It did nothing, so there is nothing to undo.
+        clear("c")?
+        give_up(true)?
+        assert World.sends() == 1 && fate()? == .Undone
+    }
+}
+
+priv fn break_off_after_a() needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    let _ = step(mut l, "a", .Once) { => "a" }?
+    let end = try { let _ = step(mut l, "c", .Once) { => lose()? }?; false } catch { Outage.TimedOut => true, _ => ? }
+    assert end
+}
+
+priv fn lose() -> str fails { Outage } { fail .TimedOut }
+
+test "an undo is in doubt like any step" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        walk(["a"])?
+        for expected in ["lost", "undo a"] {
+            let l = rise("/journal", "run")?
+            defer Life.rest(move l)?
+            let got = try {
+                unwind(mut l) { l, name =>
+                    undo(mut l, name, .Once) { _was: str => World.send(); let _ = lose()? }?
+                    true
+                }?
+                "nothing"
+            } catch { Outage.TimedOut => "lost", Halt.InDoubt(n) => n, _ => ? }
+            assert got == expected
+        }
+        assert World.sends() == 1
+        let l = rise("/journal", "run")?
+        defer Life.rest(move l)?
+        l.settle("undo a", true)?
+        call_off(mut l)?
+        assert World.sends() == 1 && l.fate()? == .Undone
+    }
+}
+
+test "undo takes only a finished step of an abandoned run" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        walk(["a", "undo a"])?
+        let l = rise("/journal", "run")?
+        defer Life.rest(move l)?
+        assert (try undo(mut l, "a", .Retry) { _s: str => () }) == .Err(.Unknown("a"))
+        // The names would clash, and nothing is given up.
+        assert (try unwind(mut l) { _l, _n => true }) == .Err(.Reused("undo a"))
+        assert l.fate()? == .Open
+        l.clear("undo a")?
+        call_off(mut l)?
+        assert (try undo(mut l, "undo a", .Retry) { _s: bool => () }) == .Err(.Unknown("undo a"))
+    }
+}
+
+test "the chronicle tells when, how long and how often" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        let t0 = std.sys.Clock.wall()
+        {
+            let l = rise("/journal", "run")?
+            defer Life.rest(move l)?
+            let _ = step(mut l, "slow", .Retry) { => std.sys.Clock.sleep(std.time.seconds(3)); 1u64 }?
+            let _ = haunt(mut l, "try", Haunting { tries: 2, pause: std.time.seconds(1) }) { => Result<u64, Outage>.Err(.TimedOut) }?
+        }
+        let d = deeds()?
+        assert d[0].began == .Some(t0) && d[0].ended == .Some(std.time.Timestamp { ns: t0.ns + std.time.seconds(3).ns })
+        assert d[0].tries == 0 && d[1].tries == 2
+        assert d[1].state == .Started && d[1].ended.is_none()
+        assert d[1].began == d[0].ended
+    }
+}
+
+test "a step that runs again keeps its first start time" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        let t0 = std.sys.Clock.wall()
+        leave_in_doubt()?
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        assert live(.Retry)? == 7
+        let d = deeds()?
+        assert d[0].began == .Some(t0) && d[0].ended == .Some(std.time.Timestamp { ns: t0.ns + std.time.seconds(60).ns })
+    }
+}
+
+test "a start recorded before 0.4 has no time" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        {
+            let db = open_journal("/journal")?
+            defer close_journal(move db)?
+            let batch = kv.WriteBatch.new()
+            batch.put(key_of(run_root("run"), "a", "started"), place_bytes(0))
+            batch.put(key_of(run_root("run"), "a", "done"), std.bytes.of_str("\"a\""))
+            write_journal(mut db, batch)?
+        }
+        let d = deeds()?
+        assert d.len() == 1 && d[0].at == 0 && d[0].state == .Done
+        assert d[0].began.is_none() && d[0].ended.is_none()
+        walk(["a", "b"])?
+        give_up(true)?
+        assert fate()? == .Undone
+    }
+}
+
+/// Wherever the power fails, an answer that was accepted is there, and otherwise the question is.
+priv layer Target.Omen: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, World } {
+    fn setup() fails { std.sys.IoError } {
+        World.reset()
+        try { pad(200)? } catch { _ => fail std.sys.io(.Invalid, "/journal") }
+    }
+    fn run() fails { std.sys.IoError } {
+        if (try trip()) != .Err(.Awaiting("go")) { fail std.sys.io(.Invalid, "/journal") }
+        answer(true) catch { _ => fail std.sys.io(.Invalid, "/journal") }
+        World.note_returned()
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        match (try trip()) {
+            .Ok(yes) => yes
+            // The steps before it may be in doubt too, as they are `.Once`.
+            .Err(.Awaiting(_)) => World.returned() == 0
+            .Err(.InDoubt(_)) => World.returned() == 0
+            .Err(_) => false
+        }
+    }
+}
+
+/// Wherever the power fails, a later life finishes the unwinding. An undo that was recorded isn't
+/// repeated: only the one the crash hit can be.
+priv layer Target.Unwind: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, World } {
+    fn setup() fails { std.sys.IoError } {
+        World.reset()
+        try { pad(200)?; let _ = try trip(); answer(false)? } catch { _ => fail std.sys.io(.Invalid, "/journal") }
+    }
+    fn run() fails { std.sys.IoError } {
+        let _ = trip() catch { _ => fail std.sys.io(.Invalid, "/journal") }
+        World.note_returned()
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let returned = World.returned() > 0
+        if returned && (try fate()) != .Ok(.Undone) { return false }
+        for _ in 0u64..2u64 { if (try trip()) != .Ok(false) { return false } }
+        let sent = World.sends()
+        (try fate()) == .Ok(.Undone) && sent >= 2 && sent <= (if returned { 2 } else { 3 })
+    }
+}
+
+test "omens survive a power cut at any write" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Omen } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 0
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}
+
+test "unwind survives a power cut at any write" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Unwind } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 0
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}

@@ -13,7 +13,7 @@ In Romanian folklore, a *strigoi* is someone who won't stay dead. It has [runs](
 ```blood
 namespace app
 
-priv fn order(dir: str) -> str needs { std.sys.Fs, std.sys.Stdio } fails { strigoi.Halt } {
+priv fn order(dir: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { strigoi.Halt } {
     let l = strigoi.rise(dir, "order-1042")?
     defer strigoi.Life.rest(move l)?
     let id = strigoi.step(mut l, "charge", .Once) { => std.sys.Stdio.eprintln("charging"); "ch_81" }?
@@ -35,11 +35,11 @@ Run it twice: the second run prints the receipt without charging again.
 Add this to `package.blood`, then run `blood pkg lock`:
 
 ```blood
-deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.3.0", path: "lib" }, caps: [.Fs, .Clock] }]
+deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.4.0", path: "lib" }, caps: [.Fs, .Clock, .Random] }]
 grants: [Grant { via: ["strigoi", "kv"], caps: [.Fs] }]
 ```
 
-strigoi needs Blood 0.0.25.
+Your package's own `caps` must include those three. `.Random` is only used for [encrypted journals](#encrypted-journals). strigoi needs Blood 0.0.25.
 
 ## Undead actors
 
@@ -74,6 +74,34 @@ priv fn haunt_house(mut c: strigoi.Crypt) needs { std.sys.Fs, std.sys.Clock, std
 
 One process owns a crypt and wakes one actor at a time. `c.look(actor)` reads a state and `c.tombs()` lists every actor.
 
+### Séances
+
+An actor can ask another one something. The answer comes back as a letter, so neither waits, and both may crash in between:
+
+```blood
+priv fn seance(mut c: strigoi.Crypt, until: std.time.Timestamp) needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt } {
+    let _ = c.send("medium", "start", 7u64)?
+    c.vigil() { c, name =>
+        if name == "ghost" {
+            c.wake(name, 0u64) { n, heard, q: u64 =>
+                if n.asker() is .Some(who) { n.reply(who, q * 2) }
+                heard + 1
+            }?
+        } else {
+            c.listen(name, 0u64) { n, sum, mail: strigoi.Mail<u64, u64> => match mail {
+                .Letter(q) => { n.ask_until("ghost", "q$q", until, q)?; sum }
+                .Answer(_, a) => sum + a
+                .Silence(_) => sum
+            } }?
+        }
+    }?
+}
+```
+
+- **An actor that asks uses `listen`** in place of `wake`. It gets each letter as `Mail.Letter`, `Mail.Answer` or `Mail.Silence`. All its answers must have one type.
+- **With `ask_until`, exactly one of answer and silence is handled.** An answer that comes too late, or twice, is dropped. Silence doesn't show that the other actor did nothing. `ask` waits for ever.
+- To answer in a later letter, keep `n.asker()` in the state.
+
 ## Haunting
 
 `haunt` is a step that won't let go. It tries until the work succeeds or the tries run out, and waits longer after each failure:
@@ -83,6 +111,96 @@ let page = strigoi.haunt(mut l, "fetch", strigoi.Haunting { tries: 5 }) { => try
 ```
 
 Tries are counted on disk before they run, so a process that crashes on every try runs out too. When the last one fails you get its error, and later lives halt as `Spent` without trying. Like `.Retry`, use it only for work that is safe to repeat.
+
+## Omens
+
+An omen is a step that only someone outside can finish, such as an operator who has to approve something:
+
+```blood
+if !strigoi.omen<bool>(mut l, "approval", "Send 50 kW to the battery?")? { return call_off(mut l)? }
+```
+
+Until there is an answer, it halts as `Awaiting`. Let that end the process: nobody can answer while it holds the journal. Then someone runs `tend answer journal approval true --run ID`, or your own program calls `l.answer("approval", true)`, and the next life goes on from there. An answer can't be changed, because the run may have acted on it.
+
+`omen_until` also takes a deadline and a default. Once the deadline has passed, the default becomes the answer. Nothing wakes the run by itself, so start it again after the deadline. A late answer counts until then.
+
+## Children
+
+`child` runs a function as part of the run, under a name of its own. Its steps are recorded as `NAME/STEP`, so one function can serve several times:
+
+```blood
+priv fn parcel(mut l: strigoi.Life, to: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt } {
+    let _ = strigoi.step(mut l, "pack", .Retry) { => true }?
+    strigoi.step(mut l, "send", .Once) { => "sent to $to" }?
+}
+
+priv fn ship(mut l: strigoi.Life) needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt } {
+    let _ = strigoi.child(mut l, "first") { l => parcel(mut l, "Cluj")? }?
+    let _ = strigoi.child(mut l, "second") { l => parcel(mut l, "Iași")? }?
+}
+```
+
+Once a child has its result, it isn't entered again. Children run one after the other, in the same journal and process. From outside, use the full name: `settle` takes `second/send`, and so does `undo`.
+
+## Molting
+
+Old runs must find their old steps, or they halt as `Diverged`. To change the steps while such runs are unfinished, ask `molt`:
+
+```blood
+priv fn weigh_and_send(mut l: strigoi.Life) needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt } {
+    if l.molt("weigh before sending")? { let _ = strigoi.step(mut l, "weigh", .Retry) { => 12u64 }? }
+    let _ = strigoi.step(mut l, "send", .Once) { => true }?
+}
+```
+
+It returns false for a run that already went past this place, and true for any other, in every later life too. To drop a step, run it only if `molt` returns false. Give each change its own name, and remove the check when no older run is left. `molt` covers adding and dropping steps, not a step whose result changes type: give that one a new name.
+
+## Autumn
+
+`l.amen()` says that a run is finished. Say it last: after it, a new step halts as `Finished`. Then `c.autumn(older)`, or `tend autumn journal 30`, buries every run that said amen or was all undone more than that long ago.
+
+A run that didn't say so is left alone, even if all its steps are done, since it may have been interrupted before the next one. That includes runs from before 0.4. A buried run's id starts over, so keep runs for longer than anything might start them again.
+
+## Undoing a run
+
+To give a run up, `unwind` it. It goes through the finished steps, the last one first, and asks you to `undo` each with its recorded result:
+
+```blood
+priv fn call_off(mut l: strigoi.Life) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { strigoi.Halt } {
+    strigoi.unwind(mut l) { l, name =>
+        if name == "reserve" {
+            strigoi.undo(mut l, name, .Retry) { kw: u64 => std.sys.Stdio.eprintln("cancel $kw kW") }?
+            return true
+        }
+        name == "measure" // needs no undoing
+    }?
+}
+```
+
+- **The decision is on disk before anything is undone.** After a crash, start the run again and it goes on undoing. It starts no new step, whatever the code does: that halts as `Abandoned`.
+- **Get back to `unwind` in every life.** That happens by itself if a recorded result led there, such as an omen's answer. Otherwise check `l.fate()` right after `rise`.
+- **An undo is a step too**, called `undo NAME`, with the same policies and the same doubts. strigoi can't promise that the outside world is back as it was, only that each undo ran and reported success.
+- **A step in doubt stops the unwinding**, since nobody knows if there is anything to undo. `settle` it if it took effect, `clear` it if it didn't.
+- Return false for a step you don't know. It halts as `Unknown` rather than being forgotten.
+
+## Encrypted journals
+
+`rise_sealed` and `Crypt.open_sealed` encrypt everything the journal stores as a value: results, questions, states, letters and times. Make the key with `openssl rand -hex 32`:
+
+```blood
+priv fn open_with_key(hex: str) -> strigoi.Life needs { std.sys.Fs, std.sys.Random } fails { strigoi.Halt } {
+    let key = strigoi.Key.from_hex(hex) ?? { fail strigoi.Halt.Sealed }
+    strigoi.rise_sealed("journal", "order-1042", key)?
+}
+```
+
+> **Don't rely on this for secrets that matter.** It uses ChaCha20-Poly1305 and HKDF-SHA256 from Blood's standard library, which nobody has audited, and nobody has audited strigoi either.
+
+- **Still readable:** run ids, step names, actor names, the ids of letters and questions, sizes, and how much there is.
+- **Not noticed:** someone who puts back an older copy of the whole journal.
+- **A lost key is a lost journal.** Keep it somewhere else than next to the journal.
+- A journal is encrypted from its first use or not at all. Anything else halts as `Sealed`. There is no way yet to change the key.
+- The sexton reads the key from `STRIGOI_KEY`.
 
 ## The sexton
 
@@ -98,7 +216,15 @@ $ ./tend settle journal charge '"ch_81"' --run order-1042
 charge: settled as "ch_81"
 ```
 
-`--actor NAME` in place of `--run` works on the letter that actor is stuck on. `clear`, `bury`, `tombs`, `stake`, `unstake`, `burn` and `forget-ids` do what the library calls of the same name do. The sexton can't check that a result has the type the step returns. If it hasn't, the next life halts with `Corrupt`, and you can settle it again.
+`chronicle` shows the same steps with their times:
+
+```console
+$ ./tend chronicle journal --run activation-7
+2026-12-28T17:02:11Z  1. reserve: done, took 41 ms
+2026-12-28T17:02:11Z  2. approval: waiting for an answer: Send 50 kW to the battery?, 12 min ago
+```
+
+`answer` answers an [omen](#omens). `--actor NAME` in place of `--run` works on the letter that actor is stuck on. `clear`, `bury`, `autumn`, `tombs`, `stake`, `unstake`, `burn` and `forget-ids` do what the library calls of the same name do. The sexton can't check that a result has the type the step returns. If it hasn't, the next life halts with `Corrupt`, and you can settle it again.
 
 ## What it guarantees
 
@@ -108,11 +234,11 @@ These hold as long as the disk keeps what it reported as synced:
 - **A step that returned doesn't run again** in later lives. They get the recorded result.
 - **A `.Once` step runs at most once**, unless you `clear` it. If it started but no result was recorded, the next life halts with `Halt.InDoubt`. It may or may not have taken effect, and strigoi won't guess.
 - **A `.Retry` step runs again** until a result is recorded, so its work can happen several times. Use it only for work that is safe to repeat.
-- **A torn write doesn't end the run.** When the power fails during a write, the disk may keep part of it. The next life cuts off that part, which nobody was told about. Damage to anything acknowledged is refused as `Store(.Corrupt)` instead.
+- **A torn write doesn't end the run.** When the power fails during a write, the disk may keep part of it. The next life cuts off that part, which nobody was told about. Damage to anything acknowledged is refused as `Store(.Corrupt)` instead. One case escapes that: damage to the last few small writes, on a disk that also lost power before the system stored their length, looks like a torn write.
 - **A failure proves nothing.** If a step's work fails, the step stays started: a timeout doesn't show that nothing happened. The next life treats it like a crash.
 - **`sleep_until` waits for the first deadline it recorded.** A restart waits only for the time left.
 
-The tests cut the power before and after every disk write, in 16 variants each, and check these promises after a restart.
+The tests cut the power before and after every disk write, in 16 variants each, and check these promises after a restart. One goes through 200 variants per write, enough to tear the log and lose the record of its length in the same crash.
 
 ## When a run halts
 
@@ -122,13 +248,17 @@ The tests cut the power before and after every disk write, in 16 variants each, 
 | `Reused(step)` | One life used the same step name twice, even if the first try failed | Give each step its own name, such as `"send 3"` in a loop |
 | `Diverged(step)` | The steps came back in a different order | Restore the old order, or use a new run id |
 | `Corrupt(step)` | A recorded value can't be read, usually because the step's type changed | Restore the type, or `clear` the step |
-| `Unknown(step)`, `Finished(step)` | `settle` or `clear` named a step that isn't there, or `settle` named one with its own result | Check the name with `steps` |
+| `Unknown(step)` | Nothing here has that name | Check the name with `steps` |
+| `Finished(step)` | `settle` or `answer` named a step that has its result, or a run that said amen reached a new step | Leave the result, or move `amen` to the end |
+| `Sealed` | Wrong key, or a key where there is none or the other way round | Open it the way it was started |
+| `Awaiting(step)` | An omen has no answer yet | `answer` it, then start again |
+| `Abandoned(step)` | The run was given up with `unwind`, so it starts no new steps | Nothing, if it is all undone. Otherwise make sure the code gets back to `unwind` |
 | `Spent(step)` | `haunt` has used up its tries | Fix the cause, then `clear` or `settle` the step, or allow more tries |
 | `Store(error)` | The journal failed; `.Locked` means another process has it open | Fix the cause and start again |
 
 Tools for the person sorting it out:
 
-- `l.steps()` lists each step with its place and state: `Started`, `Done` or `Settled`.
+- `l.steps()` lists each step with its place and state: `Started`, `Awaiting`, `Done` or `Settled`. `l.chronicle()` adds times, tries and questions.
 - `l.settle(step, value)` records the result you verified. The value must have the type the step returns. You can settle again to correct it.
 - `l.clear(step)` forgets a step, so the next life runs it again.
 - `l.key(step)` is an idempotency key to send with a request, so the other side can drop repeats. It depends only on the run id and step name, so keep run ids unique.
@@ -137,22 +267,24 @@ Tools for the person sorting it out:
 
 **Catch a step's own errors with a `try` block.** `try { strigoi.step(..)? } catch { .. }` works. The compiler refuses the short form, `try strigoi.step(..)`, when the step's work has an error type of its own.
 
-**Branch only on recorded results.** Each life must reach the same steps in the same order. If you catch an error and run a fallback step, the next life may not hit that error, takes the other path and halts as `Diverged`. Return the outcome from the step as a value, then branch on it. Adding steps at the end is fine; renaming, inserting or removing recorded ones isn't.
+**Branch only on recorded results.** Each life must reach the same steps in the same order. If you catch an error and run a fallback step, the next life may not hit that error, takes the other path and halts as `Diverged`. Return the outcome from the step as a value, then branch on it. Adding steps at the end is fine; renaming, inserting or removing recorded ones isn't, unless you ask [`molt`](#molting).
 
 **Close the life on every path.** `Life` is linear, so the compiler insists. `defer strigoi.Life.rest(move l)?` right after `rise` covers it.
 
 ## Limits
 
-- **No secrets.** Step results are stored as plain JSON in the journal, unencrypted.
+- **No secrets.** Step results are stored as plain JSON, unless the journal is [encrypted](#encrypted-journals), and that is unaudited.
 - One process per journal directory, and one step or letter at a time. No distributed workers and no web UI.
 - Results must survive a trip through JSON. A NaN or infinite float doesn't: the step finishes, but the next life halts with `Corrupt`.
-- A journal grows until you `bury` finished runs with `Crypt.bury` or the sexton. A buried run's id starts over: its steps run again. The ids of letters stay until you forget them with `forget_ids` or the sexton.
-- Every write waits for the disk twice. A step takes two writes, a sent letter one, and handling a letter one more on top of its steps.
+- A journal grows until you bury finished runs, one by one with `bury` or all the old ones with [`autumn`](#autumn). A buried run's id starts over: its steps run again. The ids of letters stay until you forget them with `forget_ids` or the sexton.
+- Every write waits for the disk once, and twice if it crosses into another 512-byte sector. A step takes two writes, a sent letter one, and handling a letter one more on top of its steps.
 - `Life.key` inside a letter depends on the actor's name and the letter's number, so two crypts with the same actor names share keys.
 - `sleep_until` follows the wall clock. Setting the clock forward ends the wait early.
+- The chronicle's times come from the wall clock too, so they are only as right as that is.
 - Keys from `l.key` use Blood's unaudited SHA-256. They are for spotting repeats, not for security.
 - The journal format can change in any version before 1.0.
-- 0.3 opens journals written by 0.2 and 0.1. Don't go back to 0.1 with one that a later version has opened: 0.1 doesn't record how much was acknowledged, so the later version could cut off results after a torn write.
+- 0.4 opens journals written by any earlier version. Steps recorded before 0.4 have no times.
+- Don't go back to an older version with a journal that a later one has opened. Before 0.4, strigoi doesn't know that a run was given up and would carry on with it. 0.1 doesn't record how much was acknowledged, so the later version could cut off results after a torn write.
 
 ## Development
 
@@ -163,6 +295,6 @@ just demo
 just hunt
 ```
 
-`just demo` runs a simulated flex activation (reserve, send setpoint, wait for ack, confirm, settle), kills it twice with SIGKILL and shows what each restart skips and what is in doubt. The code is in [`demo/flex.blood`](demo/flex.blood).
+`just demo` runs a simulated flex activation (reserve, get approval, send setpoint, wait for ack, confirm, settle), kills it twice with SIGKILL and shows what each restart skips and what is in doubt. Then it does it again with an operator who refuses (no answer in 15 minutes would count as no), and kills it while it cancels the reservation. The code is in [`demo/flex.blood`](demo/flex.blood).
 
 `just hunt` kills a coven of five actors up to 20 times with SIGKILL while they pass coins around, then checks that every coin is still there. The code is in [`coven/coven.blood`](coven/coven.blood).

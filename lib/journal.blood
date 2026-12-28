@@ -8,6 +8,10 @@
 // then refuses it, we cut it back to that length: whatever lies past it was never acknowledged.
 // Damage below that length is real, and stays `Corrupt`. So does a log shorter than that, which kv
 // alone would take for a torn write and accept.
+//
+// That record costs a second sync, but not every write needs one. A write that stays within one
+// sector is there or it isn't: it can't tear. So the length is synced only before a write that
+// crosses into another sector. After any other, it is written and left to the system to store.
 namespace strigoi
 
 priv linear struct Journal {
@@ -15,6 +19,10 @@ priv linear struct Journal {
     /// Holds the [[strigoi.Mark]], in one sector. A torn mark does no harm: it is only written while
     /// the log is whole, and kv opens a whole log without our help.
     priv tail: std.os.Fd
+    /// How much of the log the mark on disk is sure to cover.
+    priv sure: Mark
+    /// Set if the journal is encrypted.
+    priv seal: Option<Seal>
 }
 
 /// The log's file name, and how much of it was acknowledged.
@@ -26,8 +34,41 @@ const SECTOR: u64 = 512
 /// Flush well before kv would do it by itself inside a write, so that no write lands in a log whose
 /// length isn't recorded yet.
 const FLUSH_AT: u64 = 8_388_608
+/// What kv adds to a batch in its log: a header before it and a checksum after.
+const FRAME_EXTRA: u64 = 40
 
 priv fn open_journal(dir: str) -> Journal needs { std.sys.Fs } fails { Halt } {
+    let j = raise_journal(dir)?
+    errdefer { let _ = try close_journal(move j) }
+    if raw_get(mut j, SEAL_KEY)?.is_some() { fail Halt.Sealed }
+    j
+}
+
+/// Opens an encrypted journal, or starts one if `dir` holds nothing yet.
+priv fn open_sealed_journal(dir: str, key: Key) -> Journal needs { std.sys.Fs, std.sys.Random } fails { Halt } {
+    let j = raise_journal(dir)?
+    errdefer { let _ = try close_journal(move j) }
+    let seal = new_seal(key)?
+    match raw_get(mut j, SEAL_KEY)? {
+        .Some(proof) => {
+            if open_value(seal, SEAL_KEY, proof)?.is_none() { fail Halt.Sealed }
+            j.seal = .Some(seal)
+        }
+        .None => {
+            let empty = true
+            let _ = j.db.scan_each_while(.None, .None, { _, _ => empty = false; false }) catch { e => fail Halt.Store(e) }
+            // Never half and half: what is there already would stay readable.
+            if !empty { fail Halt.Sealed }
+            j.seal = .Some(seal)
+            let batch = kv.WriteBatch.new()
+            batch.put(SEAL_KEY, std.bytes.of_str("sealed"))
+            write_journal(mut j, batch)?
+        }
+    }
+    j
+}
+
+priv fn raise_journal(dir: str) -> Journal needs { std.sys.Fs } fails { Halt } {
     let db = open_kv(dir) catch {
         kv.Error.Corrupt => {
             cut_torn_tail(dir)?
@@ -43,13 +84,16 @@ priv fn open_journal(dir: str) -> Journal needs { std.sys.Fs } fails { Halt } {
     if mark is .Some(m) && m.log == log.log && m.len > log.len { fail Halt.Store(.Corrupt) }
     // kv may have recovered a write that was synced but not marked. From here on it counts.
     write_mark(tail, log)?
-    Journal { db, tail }
+    sync_mark(tail)?
+    Journal { db, tail, sure: log, seal: .None }
 }
 
 priv fn close_journal(move j: Journal) needs { std.sys.Fs } fails { Halt } {
-    let Journal { db, tail } = move j
+    let Journal { db, tail, .. } = move j
+    let marked = try sync_mark(tail)
     std.sys.Fs.close_quiet(move tail)
     kv.KvDb.close(move db) catch { e => fail Halt.Store(e) }
+    marked?
 }
 
 /// Writes `batch` as a whole. It is on disk when this returns.
@@ -58,16 +102,56 @@ priv fn write_journal(mut j: Journal, batch: kv.WriteBatch) needs { std.sys.Fs }
         j.db.flush() catch { e => fail Halt.Store(e) }
         write_mark(j.tail, log_now(j.db)?)?
     }
+    if j.seal is .Some(_) {
+        let sealed = seal_in(mut j, batch)?
+        append_journal(mut j, sealed)?
+    } else {
+        append_journal(mut j, batch)?
+    }
+}
+
+priv fn seal_in(mut j: Journal, batch: kv.WriteBatch) -> kv.WriteBatch fails { Halt } {
+    let seal = std.mem.replace(mut j.seal, .None) ?? { fail Halt.Sealed }
+    defer j.seal = .Some(seal)
+    seal_batch(mut seal, batch)?
+}
+
+priv fn append_journal(mut j: Journal, batch: kv.WriteBatch) needs { std.sys.Fs } fails { Halt } {
+    let before = log_now(j.db)?
+    if before != j.sure && !fits_sector(before.len, batch.byte_len()) {
+        sync_mark(j.tail)?
+        j.sure = before
+    }
     j.db.write_batch(batch) catch { e => fail Halt.Store(e) }
     write_mark(j.tail, log_now(j.db)?)?
 }
 
+/// Whether a batch of `size` bytes, appended to a log of `len`, stays within the sector it starts in.
+/// A new sector gets one more byte, so starting one never counts as fitting.
+priv fn fits_sector(len: u64, size: u64) -> bool {
+    let used = len % SECTOR
+    used != 0 && size <= SECTOR && used + size + FRAME_EXTRA <= SECTOR
+}
+
 priv fn read_journal(mut j: Journal, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Halt } {
+    let raw = raw_get(mut j, key)? ?? { return .None }
+    let .Some(seal) = j.seal else { return .Some(raw) }
+    .Some(open_value(seal, key, raw)? ?? { fail Halt.Store(.Corrupt) })
+}
+
+priv fn raw_get(mut j: Journal, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Halt } {
     j.db.get(key) catch { e => fail Halt.Store(e) }
 }
 
 priv fn scan_journal(j: Journal, prefix: [u8]) -> Vec<kv.Entry> needs { std.sys.Fs } fails { Halt } {
-    j.db.scan_prefix(prefix) catch { e => fail Halt.Store(e) }
+    let all = j.db.scan_prefix(prefix) catch { e => fail Halt.Store(e) }
+    let .Some(seal) = j.seal else { return all }
+    let out: Vec<kv.Entry> = []
+    for e in all {
+        let value = open_value(seal, e.key, e.value)? ?? { fail Halt.Store(.Corrupt) }
+        out.push(kv.Entry { key: e.key.clone(), value })
+    }
+    out
 }
 
 /// `.Stable` puts a write on disk before it returns, which every promise here rests on.
@@ -94,10 +178,12 @@ priv fn log_now(db: kv.KvDb) -> Mark needs { std.sys.Fs } fails { Halt } {
 }
 
 priv fn write_mark(tail: std.os.Fd, mark: Mark) needs { std.sys.Fs } fails { Halt } {
-    try {
-        write_whole(tail, 0, encode_mark(mark))?
-        std.sys.Fs.sync(tail, .Stable)?
-    } catch { std.sys.IoError { .. } => fail Halt.Store(.Io) }
+    write_whole(tail, 0, encode_mark(mark)) catch { std.sys.IoError { .. } => fail Halt.Store(.Io) }
+}
+
+/// Puts the last mark on disk for certain.
+priv fn sync_mark(tail: std.os.Fd) needs { std.sys.Fs } fails { Halt } {
+    std.sys.Fs.sync(tail, .Stable) catch { std.sys.IoError { .. } => fail Halt.Store(.Io) }
 }
 
 /// Checksum, length, name, and zeros up to one sector.

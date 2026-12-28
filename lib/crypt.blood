@@ -13,9 +13,35 @@ pub linear struct Night {
     pub life: Life
     priv actor: str
     priv out: Vec<Letter>
+    /// Who asked, if the letter is a question.
+    priv asked_by: Option<Asker>
+    /// The question that this letter closes, if it is an answer or a silence.
+    priv closes: Option<str>
+    priv asks: Vec<Ask>
+    /// This letter's number, which no other letter of this actor has.
+    priv number: u64
 }
 
 priv struct Letter { priv to: str, priv due: u64, priv body: Vec<u8> }
+
+/// A question this letter puts, and when to give up on it.
+priv struct Ask { priv id: str, priv until: Option<u64> }
+
+/// Someone waiting for an answer: see [[strigoi.Night.asker]]. It can be part of an actor's state, to
+/// answer in a later letter.
+@derive(Eq, Show, std.Json)
+pub struct Asker { priv who: str, priv id: str, priv token: u64 }
+
+/// What [[strigoi.Crypt.listen]] hands an actor that asks questions.
+@derive(Eq, Show)
+pub enum Mail<M, A> {
+    /// An ordinary letter, or someone else's question.
+    Letter(M)
+    /// The answer to the question of this id.
+    Answer(str, A)
+    /// The question of this id got no answer in time.
+    Silence(str)
+}
 
 /// A letter's place in its mailbox: earliest due first, then in the order sent.
 @derive(Copy, Eq, Show)
@@ -36,9 +62,16 @@ pub struct Tomb {
 /// Opens the crypt in `dir`. It locks the directory, as [[strigoi.rise]] does, and the two can share
 /// one directory at different times.
 pub fn Crypt.open(dir: str) -> Crypt needs { std.sys.Fs } fails { Halt } {
-    let db = open_journal(dir)?
-    let life = Life { db, root: [], seen: Set.new(), past: Map.new(), at: 0, dues: [] }
-    Crypt { night: Night { life, actor: "", out: [] } }
+    crypt_in(open_journal(dir)?)
+}
+
+/// Like [[strigoi.Crypt.open]], for a journal whose values are encrypted: see [[strigoi.rise_sealed]].
+pub fn Crypt.open_sealed(dir: str, key: Key) -> Crypt needs { std.sys.Fs, std.sys.Random } fails { Halt } {
+    crypt_in(open_sealed_journal(dir, key)?)
+}
+
+priv fn crypt_in(move db: Journal) -> Crypt {
+    Crypt { night: Night { life: idle_life(move db), actor: "", out: [], asked_by: .None, closes: .None, asks: [], number: 0 } }
 }
 
 /// Closes the crypt. The actors keep.
@@ -70,13 +103,60 @@ pub fn Crypt.send_at<M: std.Json>(mut c: Crypt, to: str, id: str, when: std.time
 ///
 /// If `handle` fails, nothing changes and the letter stays next. An actor never skips a letter: a
 /// letter that can't be handled blocks it until the cause is fixed or the letter is staked.
+///
+/// An actor that asks questions needs [[strigoi.Crypt.listen]] instead: an answer fails here with
+/// `Halt.Corrupt` and the actor's name.
 pub fn Crypt.wake<S: std.Json, M: std.Json>(mut c: Crypt, actor: str, start: S, handle: (mut Night, S, M) -> S fails E) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Halt, E } {
+    c.serve(actor, start) { n, state, env =>
+        if env.kind != PLAIN && env.kind != QUESTION { fail Halt.Corrupt(actor.clone()) }
+        let message = std.json.decode_bytes<M>(env.json) catch { _ => fail Halt.Corrupt(actor.clone()) }
+        handle(mut n, state, message)?
+    }?
+}
+
+/// Like [[strigoi.Crypt.wake]], for an actor that asks questions with [[strigoi.Night.ask]]. It gets
+/// its ordinary letters as `Mail.Letter`, answers as `Mail.Answer`, and `Mail.Silence` when time ran
+/// out. All answers must have the one type `A`.
+pub fn Crypt.listen<S: std.Json, M: std.Json, A: std.Json>(mut c: Crypt, actor: str, start: S, handle: (mut Night, S, Mail<M, A>) -> S fails E) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Halt, E } {
+    c.serve(actor, start) { n, state, env =>
+        let mail: Mail<M, A> = if env.kind == ANSWER {
+            .Answer(env.id.clone(), std.json.decode_bytes<A>(env.json) catch { _ => fail Halt.Corrupt(actor.clone()) })
+        } else if env.kind == SILENCE {
+            .Silence(env.id.clone())
+        } else {
+            .Letter(std.json.decode_bytes<M>(env.json) catch { _ => fail Halt.Corrupt(actor.clone()) })
+        }
+        handle(mut n, state, mail)?
+    }?
+}
+
+/// The work of `wake` and `listen`, which differ in how they read a letter.
+priv fn Crypt.serve<S: std.Json>(mut c: Crypt, actor: str, start: S, handle: (mut Night, S, Envelope) -> S fails E) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Halt, E } {
     let begun = c.in_hand(actor)?
     let slot = begun ?? c.head(actor)? ?? { return false }
     if begun.is_none() && slot.due > due_at(std.sys.Clock.wall()) { return false }
     let raw = c.read(mail_key(actor, "mail", slot))? ?? { fail Halt.Corrupt(actor.clone()) }
-    let message = std.json.decode_bytes<M>(raw) catch { _ => fail Halt.Corrupt(actor.clone()) }
+    let env = read_envelope(raw) ?? { fail Halt.Corrupt(actor.clone()) }
+    let closing = env.kind == ANSWER || env.kind == SILENCE
+    let hush: Option<Slot> = .None
+    if closing {
+        let open = c.read(asked_key(actor, env.id))?
+        let r = std.bytes.Reader.new(open ?? [])
+        if open.is_none() || r.u64_be() != .Some(env.token) {
+            // The question was closed before this came. Nobody waits for it now.
+            let batch = kv.WriteBatch.new()
+            batch.delete(mail_key(actor, "mail", slot))
+            batch.delete(actor_key(actor, "hand"))
+            c.commit(batch)?
+            return true
+        }
+        hush = take_slot(mut r)
+    }
     enter(mut c.night.life, night_root(actor, slot.seq))?
+    c.night.number = slot.seq
+    c.night.asks = []
+    c.night.closes = if closing { .Some(env.id.clone()) } else { .None }
+    c.night.asked_by = if env.kind == QUESTION { .Some(Asker { who: env.who.clone(), id: env.id.clone(), token: env.token }) } else { .None }
     c.night.actor = actor.clone()
     c.night.out = []
     // A letter that did outside work is finished before another starts, even if an earlier one turns
@@ -86,16 +166,34 @@ pub fn Crypt.wake<S: std.Json, M: std.Json>(mut c: Crypt, actor: str, start: S, 
     let next = match c.read(actor_key(actor, "state"))? {
         .Some(kept) => {
             let state = std.json.decode_bytes<S>(kept) catch { _ => fail Halt.Corrupt(actor.clone()) }
-            handle(mut c.night, state, message)?
+            handle(mut c.night, state, env)?
         }
-        .None => handle(mut c.night, start, message)?
+        .None => handle(mut c.night, start, env)?
     }
     let batch = kv.WriteBatch.new()
     batch.put(actor_key(actor, "state"), std.bytes.of_str(std.json.encode(next)))
     batch.delete(mail_key(actor, "mail", slot))
     batch.delete(actor_key(actor, "hand"))
     forget(c.night.life.db, mut batch, night_root(actor, slot.seq))?
+    if closing {
+        batch.delete(asked_key(actor, env.id))
+        // The answer came first, so its silence needn't.
+        if hush is .Some(s) {
+            batch.delete(mail_key(actor, "mail", s))
+            batch.delete(mail_key(actor, "staked", s))
+        }
+    }
     let seqs: Map<str, u64> = Map.new()
+    let asks = std.mem.take(mut c.night.asks)
+    for a in asks {
+        let note = std.bytes.Bytes.new()
+        note.push_u64_be(slot.seq)
+        if a.until is .Some(due) {
+            let body = envelope(SILENCE, actor, a.id, slot.seq, [])
+            note.push_bytes(slot_bytes(c.put_letter(mut batch, mut seqs, Letter { to: actor.clone(), due, body })?))
+        }
+        batch.put(asked_key(actor, a.id), note)
+    }
     let out = std.mem.take(mut c.night.out)
     for letter in out { let _ = c.put_letter(mut batch, mut seqs, letter)? }
     c.commit(batch)?
@@ -110,6 +208,40 @@ pub fn Night.tell<M: std.Json>(mut n: Night, to: str, message: M) {
 /// Like [[strigoi.Night.tell]], but not to be opened before `when`. Tell yourself, for a timer.
 pub fn Night.tell_at<M: std.Json>(mut n: Night, to: str, when: std.time.Timestamp, message: M) {
     n.out.push(Letter { to: to.clone(), due: due_at(when), body: std.bytes.of_str(std.json.encode(message)) })
+}
+
+/// Asks `to` something when the current letter is done. The answer comes back as a letter of its own,
+/// so this actor goes on with its other letters meanwhile, and has to use [[strigoi.Crypt.listen]].
+///
+/// `id` names the question in the answer. While it is open, asking under the same id again fails with
+/// `Halt.Reused`. Each question gets at most one answer, and any further ones are dropped.
+pub fn Night.ask<M: std.Json>(mut n: Night, to: str, id: str, question: M) needs { std.sys.Fs } fails { Halt } {
+    n.put(to, id, .None, std.bytes.of_str(std.json.encode(question)))?
+}
+
+/// Like [[strigoi.Night.ask]], but if no answer has been handled by `deadline`, `Mail.Silence` comes
+/// instead, and a later answer is dropped. So exactly one of the two is handled. Silence doesn't show
+/// that the other actor did nothing.
+pub fn Night.ask_until<M: std.Json>(mut n: Night, to: str, id: str, deadline: std.time.Timestamp, question: M) needs { std.sys.Fs } fails { Halt } {
+    n.put(to, id, .Some(due_at(deadline)), std.bytes.of_str(std.json.encode(question)))?
+}
+
+priv fn Night.put(mut n: Night, to: str, id: str, until: Option<u64>, json: [u8]) needs { std.sys.Fs } fails { Halt } {
+    let open = read_journal(mut n.life.db, asked_key(n.actor, id))?.is_some() && n.closes != .Some(id.clone())
+    let again = false
+    for a in n.asks { if a.id == id { again = true } }
+    if open || again { fail Halt.Reused(id.clone()) }
+    n.asks.push(Ask { id: id.clone(), until })
+    n.out.push(Letter { to: to.clone(), due: 0, body: envelope(QUESTION, n.actor, id, n.number, json) })
+}
+
+/// Who asked, if the current letter is a question. Keep it in the state to answer later.
+pub fn Night.asker(n: Night) -> Option<Asker> { n.asked_by.clone() }
+
+/// Answers a question when the current letter is done.
+pub fn Night.reply<A: std.Json>(mut n: Night, to: Asker, answer: A) {
+    let body = envelope(ANSWER, n.actor, to.id, to.token, std.bytes.of_str(std.json.encode(answer)))
+    n.out.push(Letter { to: to.who.clone(), due: 0, body })
 }
 
 /// The name of the actor that is awake.
@@ -266,14 +398,47 @@ pub fn Crypt.vigil(mut c: Crypt, serve: (mut Crypt, str) -> bool fails E) needs 
 }
 
 /// Forgets a finished run. If its id is used again, every step runs again, `.Once` steps too. It
-/// won't bury a run with an unfinished step: that fails with `Halt.InDoubt`.
+/// won't bury a run with an unfinished step, which fails with `Halt.InDoubt` or `Halt.Awaiting`, or
+/// one that is only half undone, which fails with `Halt.Abandoned` and the run's name.
 pub fn Crypt.bury(mut c: Crypt, run: str) needs { std.sys.Fs } fails { Halt } {
-    let traces = read_traces(c.night.life.db, run_root(run))?
-    if traces.is_empty() { fail Halt.Unknown(run.clone()) }
-    for t in traces { if t.state == .Started { fail Halt.InDoubt(t.name.clone()) } }
+    enter(mut c.night.life, run_root(run))?
+    let deeds = c.night.life.chronicle()?
+    if deeds.is_empty() { fail Halt.Unknown(run.clone()) }
+    let fate = c.night.life.fate()?
+    for d in deeds {
+        // Nobody waits for these any more.
+        if fate == .Undone && (d.asks.is_some() || d.waits || d.brood) { continue }
+        if d.state == .Started { fail Halt.InDoubt(d.name.clone()) }
+        if d.state == .Awaiting { fail Halt.Awaiting(d.name.clone()) }
+    }
+    if fate == .Abandoned { fail Halt.Abandoned(run.clone()) }
     let batch = kv.WriteBatch.new()
     forget(c.night.life.db, mut batch, run_root(run))?
     c.commit(batch)?
+}
+
+/// Buries every run that ended more than `older` ago, and returns their ids. A run has ended if it
+/// said [[strigoi.Life.amen]] or is all undone. Any other run is left alone, even if every step in it
+/// is done: it may have been interrupted before the next one. So is a run that ended before 0.4.
+///
+/// A buried id starts over, so allow for the longest time in which something may start the run again.
+pub fn Crypt.autumn(mut c: Crypt, older: std.time.Duration) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let now = due_at(std.sys.Clock.wall())
+    let limit: u64 = if older.ns > 0 { older.ns.to_u64() } else { 0 }
+    let gone: Vec<str> = []
+    for run in c.runs()? {
+        let root = run_root(run)
+        let undone = c.read(key_of(root, RUN_MARK, "undone"))?
+        let given_up = c.read(key_of(root, RUN_MARK, "abandoned"))?.is_some()
+        let end = if given_up { undone } else { c.read(key_of(root, RUN_MARK, "finished"))? }
+        let .Some(raw) = end else { continue }
+        let then = place_from(raw) ?? { fail Halt.Corrupt(run.clone()) }
+        if then < now && now - then > limit {
+            c.bury(run)?
+            gone.push(run.clone())
+        }
+    }
+    gone
 }
 
 const ACTOR: u8 = 'A'
@@ -381,6 +546,56 @@ priv fn Crypt.read(mut c: Crypt, key: [u8]) -> Option<Vec<u8>> needs { std.sys.F
 
 priv fn Crypt.commit(mut c: Crypt, batch: kv.WriteBatch) needs { std.sys.Fs } fails { Halt } {
     write_journal(mut c.night.life.db, batch)?
+}
+
+// What a letter is. A plain one is only JSON, which never starts with the byte 1.
+const PLAIN: u8 = 0
+const QUESTION: u8 = 1
+const ANSWER: u8 = 2
+const SILENCE: u8 = 3
+const ENVELOPE: u8 = 1
+
+priv struct Envelope {
+    priv kind: u8
+    /// The actor that wrote it.
+    priv who: str
+    /// The question's id.
+    priv id: str
+    /// The number of the letter that asked, so that an answer to an older question of this id is told
+    /// apart.
+    priv token: u64
+    priv json: Vec<u8>
+}
+
+priv fn envelope(kind: u8, who: str, id: str, token: u64, json: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(ENVELOPE)
+    out.push_byte(kind)
+    push_part(mut out, who)
+    push_part(mut out, id)
+    out.push_u64_be(token)
+    out.push_bytes(json)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_envelope(raw: [u8]) -> Option<Envelope> {
+    if raw.len() == 0 || raw[0] != ENVELOPE { return .Some(Envelope { kind: PLAIN, who: "", id: "", token: 0, json: raw.to_vec() }) }
+    let r = std.bytes.Reader.new(raw)
+    let _ = r.u8()?
+    let kind = r.u8()?
+    let who = take_part(mut r)?
+    let id = take_part(mut r)?
+    let token = r.u64_be()?
+    let json = raw[18 + who.len() + id.len()..].to_vec()
+    .Some(Envelope { kind, who, id, token, json })
+}
+
+/// An open question: the number of the letter that asked, and the place of its silence, if any.
+priv fn asked_key(actor: str, id: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(actor_key(actor, "asked"))
+    push_part(mut out, id)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 /// 0 means at once, so a time before 1970 counts as just after it.

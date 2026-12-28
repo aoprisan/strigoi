@@ -1,0 +1,141 @@
+namespace strigoi
+
+/// The medium asks the ghost each number it is sent, and sums what comes back. Silence counts 1000.
+priv fn medium(mut c: Crypt) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    c.listen("medium", 0u64) { n, sum, mail: Mail<u64, u64> => match mail {
+        .Letter(q) => {
+            n.ask_until("ghost", "q$q", std.time.Timestamp { ns: std.time.seconds(100).ns }, q)?
+            sum
+        }
+        .Answer(_, a) => sum + a
+        .Silence(_) => sum + 1000
+    } }?
+}
+
+/// The ghost answers ten times the question, and says everything twice.
+priv fn ghost(mut c: Crypt) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    c.wake("ghost", 0u64) { n, heard, q: u64 =>
+        if n.asker() is .Some(who) { n.reply(who, q * 10); n.reply(who, q * 10) }
+        heard + 1
+    }?
+}
+
+priv fn sum_of(mut c: Crypt) -> u64 needs { std.sys.Fs } fails { Halt } { c.look<u64>("medium")? ?? 0 }
+
+test "a question brings one answer back" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        let _ = c.send("medium", "1", 1u64)?
+        let _ = c.send("medium", "2", 2u64)?
+        let start = std.sys.Clock.wall().ns
+        c.vigil() { c, name => if name == "ghost" { ghost(mut c)? } else { medium(mut c)? } }?
+        assert sum_of(mut c)? == 30
+        // Answered questions leave no silence behind to wait for.
+        assert std.sys.Clock.wall().ns == start
+        for t in c.tombs()? { assert t.waiting == 0 }
+    }
+}
+
+test "without an answer in time comes silence, and a late answer is dropped" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        let _ = c.send("medium", "1", 1u64)?
+        assert medium(mut c)?
+        assert !medium(mut c)?
+        std.sys.Clock.Test.advance(std.time.seconds(101))
+        assert medium(mut c)?
+        assert sum_of(mut c)? == 1000
+        assert ghost(mut c)?
+        while medium(mut c)? {}
+        assert sum_of(mut c)? == 1000
+        // The id is free again, and the old answers don't count for it.
+        let _ = c.send("medium", "again", 1u64)?
+        assert medium(mut c)?
+        assert ghost(mut c)?
+        while medium(mut c)? {}
+        assert sum_of(mut c)? == 1010
+    }
+}
+
+test "an answer to an older question of the same id is told apart" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        let _ = c.send("medium", "1", 1u64)?
+        assert medium(mut c)?
+        std.sys.Clock.Test.advance(std.time.seconds(101))
+        assert medium(mut c)?
+        // Asks q1 again, whose deadline has passed too; then the ghost answers the first one only.
+        let _ = c.send("medium", "2", 1u64)?
+        assert medium(mut c)?
+        assert ghost(mut c)?
+        // The first answer pair is stale and the second silence is due.
+        while medium(mut c)? {}
+        assert sum_of(mut c)? == 2000
+    }
+}
+
+test "an open question's id can't be used twice" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        let _ = c.send("medium", "1", 1u64)?
+        let _ = c.send("medium", "2", 1u64)?
+        assert medium(mut c)?
+        assert (try medium(mut c)) == .Err(.Reused("q1"))
+        let twice = try c.wake("other", 0u64) { n, s, _m: u64 => n.ask("ghost", "x", 1u64)?; n.ask("ghost", "x", 2u64)?; s }
+        assert twice == .Ok(false)
+        let _ = c.send("other", "1", 1u64)?
+        assert (try c.wake("other", 0u64) { n, s, _m: u64 => n.ask("ghost", "x", 1u64)?; n.ask("ghost", "x", 2u64)?; s }) == .Err(.Reused("x"))
+        // Someone who doesn't listen can't take an answer.
+        assert c.wake("other", 0u64) { n, s, _m: u64 => n.ask("ghost", "x", 3u64)?; s }?
+        while ghost(mut c)? {}
+        assert (try c.wake("other", 0u64) { _n, s, m: u64 => s + m }) == .Err(.Corrupt("other"))
+    }
+}
+
+test "an answer can be given in a later letter, from the state" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        let _ = c.send("medium", "1", 7u64)?
+        assert medium(mut c)?
+        let none: Option<Asker> = .None
+        assert c.wake("ghost", none.clone()) { n, _s, _q: u64 => n.asker() }?
+        let _ = c.send("ghost", "now", 5u64)?
+        assert c.wake("ghost", none.clone()) { n, s, m: u64 =>
+            assert n.asker().is_none()
+            if s is .Some(who) { n.reply(who, m) }
+            .None
+        }?
+        assert medium(mut c)?
+        assert sum_of(mut c)? == 5
+    }
+}
+
+priv fn seance() -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let c = Crypt.open("/crypt")?
+    defer Crypt.seal(move c)?
+    let _ = c.send("medium", "1", 1u64)?
+    let _ = c.send("medium", "2", 2u64)?
+    c.vigil() { c, name => if name == "ghost" { ghost(mut c)? } else { medium(mut c)? } }?
+    sum_of(mut c)?
+}
+
+/// Wherever the power fails, each question ends once.
+priv layer Target.Seance: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
+    fn setup() fails { std.sys.IoError } {}
+    fn run() fails { std.sys.IoError } { let _ = seance() catch { _ => fail std.sys.io(.Invalid, "/crypt") } }
+    fn verify() -> bool fails { std.sys.IoError } { (try seance()) == .Ok(30) && (try seance()) == .Ok(30) }
+}
+
+test "questions survive a power cut at any write" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, Target.Seance } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 0
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}

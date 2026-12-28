@@ -1,0 +1,146 @@
+namespace strigoi
+
+const HEX: str = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+
+priv fn key_a() -> Key fails { Halt } { Key.from_hex(HEX) ?? { fail Halt.Unknown("key") } }
+priv fn key_b() -> Key fails { Halt } { Key.from_hex(std.text.repeat("ff", 32)) ?? { fail Halt.Unknown("key") } }
+
+priv fn secret_run(key: Key) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Halt } {
+    let l = rise_sealed("/journal", "run", key)?
+    defer Life.rest(move l)?
+    let _ = step(mut l, "big", .Once) { => std.text.repeat("GARLIC", 400) }?
+    step(mut l, "small", .Once) { => "GARLIC" }?
+}
+
+priv fn holds(raw: [u8], what: [u8]) -> bool {
+    if raw.len() < what.len() { return false }
+    for i in 0u64..raw.len() - what.len() + 1 { if raw[i..i + what.len()] == what { return true } }
+    false
+}
+
+/// Whether any file of the journal holds `what`.
+priv fn on_disk(what: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for e in std.sys.Fs.list("/journal")? {
+        let raw = std.sys.Fs.read("/journal/${e.name}")?
+        if holds(raw, std.bytes.of_str(what)) { return true }
+    }
+    false
+}
+
+test "a key is 64 hex digits" {
+    assert Key.from_hex(HEX).is_some()
+    for bad in ["", "00", "${HEX}00", "zz${HEX[2..]}"] { assert Key.from_hex(bad).is_none() }
+}
+
+test "results in an encrypted journal can't be read from the disk" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        assert secret_run(key_a()?)? == "GARLIC"
+        assert secret_run(key_a()?)? == "GARLIC"
+        assert !on_disk("GARLIC")?
+        // Names stay readable, as documented.
+        assert on_disk("small")?
+    }
+    // The same search does find it in a plain journal.
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let l = rise("/journal", "run")?
+        defer Life.rest(move l)?
+        let _ = step(mut l, "small", .Once) { => "GARLIC" }?
+        assert on_disk("GARLIC")?
+    }
+}
+
+test "a wrong key, no key and a needless key are refused" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, FakeWorld } {
+        let _ = secret_run(key_a()?)?
+        assert (try secret_run(key_b()?)) == .Err(.Sealed)
+        assert (try live(.Once)) == .Err(.Sealed)
+        assert World.sends() == 0
+        assert secret_run(key_a()?)? == "GARLIC"
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live, FakeWorld } {
+        let _ = live(.Once)?
+        assert (try secret_run(key_a()?)) == .Err(.Sealed)
+        assert live(.Once)? == 7
+    }
+}
+
+test "every value gets its own nonce, and only opens in its place" {
+    provide { std.sys.Random.Live } {
+        let s = new_seal(key_a()?)?
+        let at = std.bytes.of_str("here")
+        let plain = std.bytes.of_str("text")
+        let one = seal_value(mut s, at, plain)?
+        let two = seal_value(mut s, at, plain)?
+        assert one != two && one[..24] != two[..24]
+        assert open_value(s, at, one)? == .Some(plain.clone())
+        assert open_value(s, std.bytes.of_str("there"), one)?.is_none()
+        for i in 0u64..one.len() {
+            let bad = one.clone()
+            bad[i] = bad[i] ^ 1
+            assert open_value(s, at, bad)?.is_none()
+        }
+        assert open_value(s, at, one[..20])?.is_none()
+        // A later opening has another epoch and still reads it.
+        let later = new_seal(key_a()?)?
+        assert later.epoch != s.epoch
+        assert open_value(later, at, one)? == .Some(plain.clone())
+        assert open_value(new_seal(key_b()?)?, at, one)?.is_none()
+    }
+}
+
+test "the cipher gives the published result" {
+    // RFC 8439, 2.8.2.
+    let key = std.enc.hex_decode_vec("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f")?
+    let aad = std.enc.hex_decode_vec("50515253c0c1c2c3c4c5c6c7")?
+    let nonce = [7u8, 0, 0, 0, 0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x47]
+    let out = std.bytes.Bytes.new()
+    let plain = std.bytes.of_str("Ladies and Gentlemen of the class of '99: If I could offer you only one tip for the future, sunscreen would be it.")
+    std.crypto.chacha20_poly1305_seal(array_32(key), nonce, aad, plain, mut out)?
+    let raw = out.view_of()
+    assert std.enc.hex_str(raw[..8]) == "d31a8d34648e60db"
+    assert std.enc.hex_str(raw[raw.len() - 16..]) == "1ae10b594f09e26a7e902ecbd0600691"
+}
+
+test "actors work in an encrypted crypt" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        for want in [30u64, 30] {
+            let c = Crypt.open_sealed("/journal", key_a()?)?
+            defer Crypt.seal(move c)?
+            let _ = c.send("medium", "1", 1u64)?
+            let _ = c.send("medium", "2", 2u64)?
+            c.vigil() { c, name => if name == "ghost" { ghost(mut c)? } else { medium(mut c)? } }?
+            assert sum_of(mut c)? == want
+        }
+    }
+}
+
+priv layer Target.Sealed: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.sys.Random, World } {
+    fn setup() fails { std.sys.IoError } { World.reset() }
+    fn run() fails { std.sys.IoError } {
+        let _ = sealed_live() catch { _ => fail std.sys.io(.Invalid, "/journal") }
+        World.note_returned()
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        match (try sealed_live()) {
+            .Ok(got) => got == 7 && World.sends() == 1
+            .Err(.InDoubt(_)) => World.returned() == 0
+            .Err(_) => false
+        }
+    }
+}
+
+priv fn sealed_live() -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, World } fails { Halt } {
+    let l = rise_sealed("/journal", "run", key_a()?)?
+    defer Life.rest(move l)?
+    let _ = step(mut l, "pad", .Retry) { => std.text.repeat("x", 100) }?
+    step(mut l, "send", .Once) { => World.send(); 7u64 }?
+}
+
+test "an encrypted journal survives a power cut at any write" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, std.sys.Random.Live, FakeWorld, Target.Sealed } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 0
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}

@@ -1,7 +1,7 @@
 namespace strigoi
 
 /// Three results of a size that makes each write straddle a sector.
-priv fn fill() needs { std.sys.Fs } fails { Halt } {
+priv fn fill() needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
     let l = rise("/journal", "run")?
     defer Life.rest(move l)?
     for n in ["a", "b", "c"] { let _ = step(mut l, n, .Once) { => std.text.repeat(n, 700) }? }
@@ -14,7 +14,7 @@ priv fn log_path() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
 }
 
 test "a torn write at the end is cut off, and what was acknowledged stays" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         fill()?
         let log = log_path()?
         let good = std.sys.Fs.read(log)?
@@ -30,7 +30,7 @@ test "a torn write at the end is cut off, and what was acknowledged stays" {
 }
 
 test "damage to what was acknowledged is refused, and left as it was" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         fill()?
         let log = log_path()?
         let bad = std.sys.Fs.read(log)?
@@ -42,7 +42,7 @@ test "damage to what was acknowledged is refused, and left as it was" {
 }
 
 test "without a tail record, a torn log is refused rather than guessed at" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         fill()?
         let log = log_path()?
         let torn = std.sys.Fs.read(log)?
@@ -55,7 +55,7 @@ test "without a tail record, a torn log is refused rather than guessed at" {
 }
 
 test "a log shorter than what was acknowledged is refused" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         fill()?
         let log = log_path()?
         let whole = std.sys.Fs.read(log)?
@@ -66,7 +66,7 @@ test "a log shorter than what was acknowledged is refused" {
 }
 
 test "a half-written mark is ignored" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         fill()?
         let mark = std.sys.Fs.read("/journal/strigoi.tail")?
         assert mark.len() == SECTOR
@@ -78,7 +78,7 @@ test "a half-written mark is ignored" {
 }
 
 test "a result that a later life has seen survives a second crash" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         assert record("one", "x", 1)? == 1
         let mark = std.sys.Fs.read("/journal/strigoi.tail")?
         assert record("two", "x", 2)? == 2
@@ -96,7 +96,7 @@ test "a result that a later life has seen survives a second crash" {
 }
 
 test "a journal too big for one log keeps every result" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         let first = log_after_big_steps()?
         assert first != log_path()?
         let l = rise("/journal", "big")?
@@ -109,7 +109,7 @@ test "a journal too big for one log keeps every result" {
 }
 
 /// Ten steps of a megabyte each. Returns the log's path after the first.
-priv fn log_after_big_steps() -> str needs { std.sys.Fs } fails { Halt, std.sys.IoError } {
+priv fn log_after_big_steps() -> str needs { std.sys.Fs, std.sys.Clock } fails { Halt, std.sys.IoError } {
     let l = rise("/journal", "big")?
     defer Life.rest(move l)?
     let first = ""
@@ -122,4 +122,76 @@ priv fn log_after_big_steps() -> str needs { std.sys.Fs } fails { Halt, std.sys.
 
 priv fn kv_refuses() -> bool needs { std.sys.Fs } {
     try { kv.KvDb.close(open_kv("/journal")?)?; false } catch { e => e is kv.Error.Corrupt }
+}
+
+test "a write grows the log by what we reckon with" {
+    provide { std.sys.MemFs } {
+        let j = open_journal("/journal")?
+        defer close_journal(move j)?
+        for size in 0u64..700u64 {
+            let batch = kv.WriteBatch.new()
+            batch.put([1u8], Vec.filled<u8>(size, 7))
+            let before = log_now(j.db)?
+            let fits = fits_sector(before.len, batch.byte_len())
+            let expected = before.len + batch.byte_len() + FRAME_EXTRA
+            append_journal(mut j, batch)?
+            let after = log_now(j.db)?
+            assert after.log == before.log && after.len >= expected
+            // One write in one sector: that is what `fits` has to mean.
+            if fits { assert after.len == expected && before.len / SECTOR == (after.len - 1) / SECTOR }
+        }
+    }
+}
+
+const STEPS: u64 = 8
+
+/// Steps of many sizes, so that writes fall inside a sector, up to its end and across it.
+priv fn many() needs { std.sys.Fs, std.sys.Clock, World } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    for i in 0u64..STEPS {
+        let _ = step(mut l, "s$i", .Retry) { => World.send(); std.text.repeat("y", (i * 67) % 200) }?
+        if World.returned() == i { World.note_returned() }
+    }
+}
+
+priv layer Target.Many: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, World } {
+    fn setup() fails { std.sys.IoError } { World.reset() }
+    fn run() fails { std.sys.IoError } { many() catch { _ => fail std.sys.io(.Invalid, "/journal") } }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let (sent, back) = (World.sends(), World.returned())
+        if (try many()).is_err() { return false }
+        // None of those that returned ran again.
+        let again = World.sends() - sent
+        again <= STEPS - back && again + 1 >= STEPS - back
+    }
+}
+
+/// The standard sweep tries 16 crashes per cut. That is too few to tear the log and lose the mark in
+/// the same crash, which is what the syncs of the mark are for. So this tries far more. Returns the
+/// cuts it made, or the first one that lost something.
+priv fn deep_sweep(seeds: u64) -> Result<u64, (u64, u64)> needs { std.sim.Disk, std.sim.CutSweepTarget } fails { std.sys.IoError } {
+    let cut: u64 = 1
+    while true {
+        for seed in 0u64..seeds {
+            let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+            std.sim.CutSweepTarget.setup()?
+            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: cut, before: false })?
+            let finished = (try std.sim.CutSweepTarget.run()).is_ok()
+            // The last cut comes after everything, so the run doesn't notice it.
+            if finished && std.sim.Disk.run(std.sim.SimOp.CutState)? is .Cut { hit: false, .. } { return .Ok(cut - 1) }
+            let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })?
+            if (try std.sim.CutSweepTarget.verify()) != .Ok(true) { return .Err((cut, seed)) }
+        }
+        cut += 1
+    }
+    .Ok(cut)
+}
+
+test "no step that returned is lost, even if the log tears and the mark is lost" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Many } {
+        let end = deep_sweep(200)?
+        assert end.err() == .None
+        assert (end.ok() ?? 0) > 40
+    }
 }
