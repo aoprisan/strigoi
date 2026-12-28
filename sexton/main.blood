@@ -2,7 +2,7 @@
 namespace sexton
 
 @derive(cli.Command)
-@cli.Command(name: "sexton", version: "0.2.0")
+@cli.Command(name: "sexton", version: "0.3.0")
 priv enum Cli {
     /// List the runs and how far each one got
     Runs {
@@ -54,7 +54,14 @@ priv enum Cli {
         @cli.Command(positional: true, help: "The run")
         run: str,
     }
-    /// Set aside the letter an actor is stuck on, so that it can go on with the next
+    /// Forget the ids of old letters. Sending one of them again then delivers it twice
+    ForgetIds {
+        @cli.Command(positional: true, help: "The journal's directory")
+        dir: str,
+        @cli.Command(positional: true, help: "Forget ids sent more than this many days ago")
+        days: u64,
+    }
+    /// Set aside an actor's next letter, so that it can go on with the one after
     Stake {
         @cli.Command(positional: true, help: "The journal's directory")
         dir: str,
@@ -97,7 +104,7 @@ priv fn owner_of(run: Option<str>, actor: Option<str>) -> Owner fails { Fault } 
     }
 }
 
-priv fn tend(c: Cli) needs { std.sys.Fs, std.sys.Stdio } fails { strigoi.Halt, Fault } {
+priv fn tend(c: Cli) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { strigoi.Halt, Fault } {
     match c {
         .Runs { dir } => runs(dir)?
         .Tombs { dir } => tombs(dir)?
@@ -114,6 +121,12 @@ priv fn tend(c: Cli) needs { std.sys.Fs, std.sys.Stdio } fails { strigoi.Halt, F
         .Bury { dir, run } => {
             with_crypt(dir) { c => c.bury(run)? }?
             say("$run: buried")?
+        }
+        .ForgetIds { dir, days } => {
+            if days > 36_500 { fail Fault { msg: "that is more than 100 years" } }
+            let age = std.time.seconds(days.to_i64() * 86_400)
+            let gone = with_crypt(dir) { c => c.forget_ids(age)? }?
+            say("${count(gone, "id")} forgotten")?
         }
         .Stake { dir, actor } => {
             let number = with_crypt(dir) { c => c.stake(actor)? }?
@@ -211,7 +224,7 @@ priv fn explain(h: strigoi.Halt) -> str {
 }
 
 /// Runs a command. Every way it can fail becomes one line for the operator.
-priv fn work(c: Cli) needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+priv fn work(c: Cli) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Fault } {
     try { tend(c)? } catch {
         Fault { msg } => fail Fault { msg }
         h => fail Fault { msg: explain(h) }

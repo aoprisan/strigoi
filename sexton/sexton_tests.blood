@@ -1,7 +1,7 @@
 namespace sexton
 
 /// Runs one command line and returns what it printed, or `error: ` and why it failed.
-priv fn tells(args: Vec<str>) -> str needs { std.sys.Fs } fails { cli.Usage, std.Malformed } {
+priv fn tells(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails { cli.Usage, std.Malformed } {
     provide { std.sys.Stdio.Capture } {
         try { work(cli.parse<Cli>(args)?)? } catch {
             Fault { msg } => return "error: $msg"
@@ -37,7 +37,7 @@ priv fn stuck_actor() needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt }
 }
 
 test "tend a stuck run" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         stuck_run()?
         assert tells(["runs", "/j"])? == "boiler: 2 steps, 1 unfinished\n"
         assert tells(["steps", "/j", "--run", "boiler"])? == "1. ask: done\n2. heat: started, no result\n"
@@ -71,12 +71,18 @@ test "tend a stuck actor" {
         assert tells(["tombs", "/j"])? == "igor: no state yet\n  1 letter waiting\n  letter 0 staked\n"
         assert tells(["unstake", "/j", "igor", "0"])? == "igor: letter 0 is back in the mailbox\n"
         assert tells(["burn", "/j", "igor", "0"])? == "error: nothing here called 'igor #0'"
+        assert tells(["stake", "/j", "igor"])? == "igor: letter 0 staked\n"
+        assert tells(["stake", "/j", "igor"])? == "igor: letter 1 staked\n"
         assert tells(["stake", "/j", "igor"])? == "error: nothing here called 'igor'"
+        assert tells(["burn", "/j", "igor", "0"])? == "igor: letter 0 burned\n"
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        assert tells(["forget-ids", "/j", "2"])? == "0 ids forgotten\n"
+        assert tells(["forget-ids", "/j", "1"])? == "1 id forgotten\n"
     }
 }
 
 test "a mistyped path creates nothing" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
         assert tells(["runs", "/typo"])? == "error: no journal in /typo"
         assert !std.sys.Fs.exists("/typo")?
         stuck_run()?

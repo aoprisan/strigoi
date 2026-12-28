@@ -7,7 +7,7 @@ priv fn night(dir: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio
     defer strigoi.Crypt.seal(move c)?
     deal(mut c)?
     std.sys.Stdio.eprintln("awake")
-    while round(mut c)? {}
+    watch(mut c)?
     for name in members() {
         let p = c.look<Purse>(name)? ?? Purse { kept: [], passed: 0 }
         std.sys.Stdio.eprintln("  $name passed ${p.passed} coins on and kept ${p.kept}")
