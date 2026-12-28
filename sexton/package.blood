@@ -1,0 +1,7 @@
+Package {
+    name: "sexton"
+    version: "0.2.0"
+    entry: "sexton.main"
+    caps: [.Fs, .Env, .Stdio, .Clock]
+    deps: [Dep { name: "strigoi", caps: [.Fs, .Clock] }]
+}

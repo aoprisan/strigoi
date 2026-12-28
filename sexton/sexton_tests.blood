@@ -1,0 +1,87 @@
+namespace sexton
+
+/// Runs one command line and returns what it printed, or `error: ` and why it failed.
+priv fn tells(args: Vec<str>) -> str needs { std.sys.Fs } fails { cli.Usage, std.Malformed } {
+    provide { std.sys.Stdio.Capture } {
+        try { work(cli.parse<Cli>(args)?)? } catch {
+            Fault { msg } => return "error: $msg"
+            _ => ?
+        }
+        std.sys.Stdio.Capture.stdout_text()?
+    }
+}
+
+/// Work that never answers.
+priv fn lost() -> bool fails { strigoi.Halt } { fail .Unknown("lost") }
+
+/// One run with a finished and an unfinished step.
+priv fn stuck_run() needs { std.sys.Fs } fails { strigoi.Halt } {
+    let l = strigoi.rise("/j", "boiler")?
+    defer strigoi.Life.rest(move l)?
+    let _ = strigoi.step(mut l, "ask", .Once) { => 1u64 }?
+    let end = try strigoi.step(mut l, "heat", .Once) { => lost()? }
+    if end.is_ok() { fail strigoi.Halt.Unknown("the failure") }
+}
+
+/// An actor stuck on its first letter of two.
+priv fn stuck_actor() needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt } {
+    let c = strigoi.Crypt.open("/j")?
+    defer strigoi.Crypt.seal(move c)?
+    let _ = c.send("igor", "1", "bell")?
+    let _ = c.send("igor", "2", "door")?
+    let end = try c.wake("igor", 0u64) { n, s, _m: str =>
+        let _ = strigoi.step(mut n.life, "ring", .Once) { => lost()? }?
+        s + 1
+    }
+    if end.is_ok() { fail strigoi.Halt.Unknown("the failure") }
+}
+
+test "tend a stuck run" {
+    provide { std.sys.MemFs } {
+        stuck_run()?
+        assert tells(["runs", "/j"])? == "boiler: 2 steps, 1 unfinished\n"
+        assert tells(["steps", "/j", "--run", "boiler"])? == "1. ask: done\n2. heat: started, no result\n"
+        assert tells(["bury", "/j", "boiler"])? == "error: 'heat' has no result yet: settle or clear it first"
+        assert tells(["settle", "/j", "heat", "{oops", "--run", "boiler"])? == "error: not JSON: {oops"
+        assert tells(["settle", "/j", "ask", "2", "--run", "boiler"])? == "error: 'ask' recorded its own result, which stays"
+        assert tells(["settle", "/j", "heat", "70", "--run", "boiler"])? == "heat: settled as 70\n"
+        assert tells(["steps", "/j", "--run", "boiler"])? == "1. ask: done\n2. heat: settled by hand\n"
+        assert settled_heat()? == 70
+        assert tells(["clear", "/j", "heat", "--run", "boiler"])? == "heat: cleared, it will run again\n"
+        assert tells(["runs", "/j"])? == "boiler: 1 step\n"
+        assert tells(["bury", "/j", "boiler"])? == "boiler: buried\n"
+        assert tells(["runs", "/j"])? == ""
+    }
+}
+
+priv fn settled_heat() -> u64 needs { std.sys.Fs } fails { strigoi.Halt } {
+    let l = strigoi.rise("/j", "boiler")?
+    defer strigoi.Life.rest(move l)?
+    let _ = strigoi.step(mut l, "ask", .Once) { => 0u64 }?
+    strigoi.step(mut l, "heat", .Once) { => 0u64 }?
+}
+
+test "tend a stuck actor" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        stuck_actor()?
+        assert tells(["tombs", "/j"])? == "igor: no state yet\n  2 letters waiting\n"
+        assert tells(["steps", "/j", "--actor", "igor"])? == "1. ring: started, no result\n"
+        assert tells(["settle", "/j", "ring", "true", "--actor", "igor"])? == "ring: settled as true\n"
+        assert tells(["stake", "/j", "igor"])? == "igor: letter 0 staked\n"
+        assert tells(["tombs", "/j"])? == "igor: no state yet\n  1 letter waiting\n  letter 0 staked\n"
+        assert tells(["unstake", "/j", "igor", "0"])? == "igor: letter 0 is back in the mailbox\n"
+        assert tells(["burn", "/j", "igor", "0"])? == "error: nothing here called 'igor #0'"
+        assert tells(["stake", "/j", "igor"])? == "error: nothing here called 'igor'"
+    }
+}
+
+test "a mistyped path creates nothing" {
+    provide { std.sys.MemFs } {
+        assert tells(["runs", "/typo"])? == "error: no journal in /typo"
+        assert !std.sys.Fs.exists("/typo")?
+        stuck_run()?
+        assert tells(["steps", "/j", "--run", "boler"])? == "error: no run called 'boler'"
+        assert tells(["steps", "/j"])? == "error: give either --run or --actor"
+        assert tells(["steps", "/j", "--run", "a", "--actor", "b"])? == "error: give either --run or --actor"
+    }
+}
