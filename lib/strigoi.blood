@@ -87,7 +87,8 @@ pub fn Life.rest(move l: Life) needs { std.sys.Fs } fails { Halt } {
 /// Errors raised by `op` pass through unchanged, but only a `try` block sees them:
 /// `try { step(..)? } catch { .. }`. The short form `try step(..)` does not catch them.
 ///
-/// It must stay `@inline`: a closure can't carry its `needs` into an ordinary function.
+/// It stays `@inline` so that `op` can use services, whatever the compiler. Blood 0.0.25 allows that
+/// in ordinary functions too.
 @inline
 pub fn step<T: std.Json>(mut l: Life, name: str, policy: Policy, op: () -> T fails E) -> T needs { std.sys.Fs } fails { Halt, E } {
     let at = l.claim(name)?
