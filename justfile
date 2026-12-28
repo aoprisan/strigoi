@@ -12,12 +12,11 @@ test *ARGS:
 lint:
     blood lint
 
-# M3 replaces this with the crash-and-restart demo.
+# Kill a simulated flex activation with SIGKILL, restart it, and show what it skips.
 demo:
     #!/usr/bin/env sh
     set -eu
-    dir=$(mktemp -d)
-    trap 'rm -rf "$dir"' EXIT
-    blood build demo.main -o "$dir/demo"
-    echo "first run:";  "$dir/demo" "$dir/journal"
-    echo "second run:"; "$dir/demo" "$dir/journal"
+    out=$(mktemp -d)
+    trap 'rm -rf "${out:?}"' EXIT
+    blood build demo.main -o "$out/demo"
+    demo/crash.sh "$out/demo"

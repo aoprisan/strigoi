@@ -1,22 +1,64 @@
-/// Smoke program: uses the library from another package. The flex activation demo replaces it.
+/// Flex activation demo. Everything outside the journal is simulated.
 namespace demo
 
-priv fn visit(dir: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { strigoi.Halt } {
-    let l = strigoi.rise(dir, "hello")?
+const USAGE: str = """
+usage: demo run DIR [HANG_IN_STEP]     run or resume the activation
+       demo status DIR                 list the recorded steps
+       demo settle DIR STEP KW         record the result of a step you checked yourself
+"""
+
+priv fn status(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { strigoi.Halt } {
+    let l = strigoi.rise(std.path.join(dir, "journal"), RUN)?
     defer strigoi.Life.rest(move l)?
-    strigoi.step(mut l, "greet", .Retry) { => std.sys.Stdio.eprintln("running greet"); 42u64 }?
+    for t in l.steps()? { say("  ${t.at + 1}. ${t.name}: ${label(t.state)}") }
+}
+
+priv fn label(s: strigoi.State) -> str {
+    match s {
+        .Started => "started, no result"
+        .Done => "done"
+        .Settled => "settled by hand"
+    }
+}
+
+priv fn settle(dir: str, name: str, kw: u64) needs { std.sys.Fs } fails { strigoi.Halt } {
+    let l = strigoi.rise(std.path.join(dir, "journal"), RUN)?
+    defer strigoi.Life.rest(move l)?
+    l.settle(name, kw)?
+}
+
+priv fn run(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { strigoi.Halt, Fault } {
+    if args.len() < 2 { say(USAGE); return 2 }
+    let verb = args[0].clone()
+    let dir = args[1].clone()
+    if verb == "run" && args.len() <= 3 {
+        let kw = activate(dir, if args.len() == 3 { args[2].clone() } else { "" })?
+        say("  activation complete: $kw kW")
+    } else if verb == "status" && args.len() == 2 {
+        status(dir)?
+    } else if verb == "settle" && args.len() == 4 {
+        let kw = std.num.parse_u64(args[3]) ?? { fail Fault { msg: "KW must be a whole number" } }
+        settle(dir, args[2], kw)?
+        say("  ${args[2]}: settled as $kw kW")
+    } else {
+        say(USAGE)
+        return 2
+    }
+    0
+}
+
+priv fn explain(h: strigoi.Halt) -> str {
+    match h {
+        .InDoubt(name) => "'$name' is in doubt: it started, but nobody knows if it took effect. Check, then settle it."
+        _ => "$h"
+    }
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let args = std.os.args()
-        if args.len() != 1 { std.sys.Stdio.eprintln("usage: demo JOURNAL_DIR"); return 2 }
-        try {
-            let n = visit(args[0])?
-            std.sys.Stdio.eprintln("greet = $n")
-            0
-        } catch {
-            e => { std.sys.Stdio.eprintln("halted: $e"); 1 }
+        try { run(std.os.args())? } catch {
+            Fault { msg } => { say("  stopped: $msg"); 1 }
+            h => { say("  HALT  ${explain(h)}"); 3 }
         }
     }
 }

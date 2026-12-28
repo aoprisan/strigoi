@@ -1,0 +1,44 @@
+namespace demo
+
+priv fn count(log: str, word: str) -> u64 {
+    let n: u64 = 0
+    for line in log.lines() { if line.starts_with(word) { n += 1 } }
+    n
+}
+
+test "a second run repeats nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/d")?
+        assert activate("/d", "")? == 50
+        let log = site_log("/d")?
+        assert activate("/d", "")? == 50
+        assert site_log("/d")? == log
+        for word in ["reserve", "setpoint", "confirm", "settle"] { assert count(log, word) == 1 }
+    }
+}
+
+test "an interrupted setpoint halts until someone settles it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/d")?
+        let lost = try { lose_setpoint_reply("/d")?; false } catch { Fault { msg } => msg == "no reply", _ => ? }
+        assert lost
+        let halted = try { let _ = activate("/d", "")?; false } catch { strigoi.Halt.InDoubt(n) => n == "send setpoint", _ => ? }
+        assert halted
+        assert count(site_log("/d")?, "setpoint") == 1
+        settle("/d", "send setpoint", 50)?
+        assert activate("/d", "")? == 50
+        assert count(site_log("/d")?, "setpoint") == 1
+    }
+}
+
+/// The battery gets the setpoint, but the reply is lost.
+priv fn lose_setpoint_reply(dir: str) needs { std.sys.Fs } fails { strigoi.Halt, Fault } {
+    let l = strigoi.rise(std.path.join(dir, "journal"), RUN)?
+    defer strigoi.Life.rest(move l)?
+    let _ = strigoi.step(mut l, "reserve", .Retry) { => POWER_KW }?
+    let _ = strigoi.step(mut l, "send setpoint", .Once) { =>
+        site_tell(dir, "setpoint $POWER_KW kW")?
+        if true { fail Fault { msg: "no reply" } }
+        POWER_KW
+    }?
+}
