@@ -1,0 +1,201 @@
+namespace strigoi
+
+@derive(Copy, Eq, Show)
+priv enum Outage { TimedOut }
+
+/// The outside service. It lives beside the simulated disk, not on it, so a crash can't undo what
+/// was sent. `returned` counts the times the caller got its result back from the step.
+priv service World {
+    fn reset()
+    fn send()
+    fn sends() -> u64
+    fn note_returned()
+    fn returned() -> u64
+}
+
+@derive(Copy)
+priv struct Tally { priv sends: u64 = 0, priv returned: u64 = 0 }
+
+priv layer World.Fake(): World {
+    let state: Shared<Mutex<Tally>> = Shared.new_mutex<Tally>(Tally {})
+    fn reset() { Shared.with_mutex<Tally, ()>(state) { mut t: Tally => t = Tally {} } }
+    fn send() { Shared.with_mutex<Tally, ()>(state) { mut t: Tally => t.sends += 1 } }
+    fn sends() -> u64 { Shared.with_mutex<Tally, u64>(state) { mut t: Tally => t.sends } }
+    fn note_returned() { Shared.with_mutex<Tally, ()>(state) { mut t: Tally => t.returned += 1 } }
+    fn returned() -> u64 { Shared.with_mutex<Tally, u64>(state) { mut t: Tally => t.returned } }
+}
+
+/// One life of the run under test: send, get 7 back, finish.
+priv fn live(policy: Policy) -> u64 needs { std.sys.Fs, World } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    let got = step(mut l, "send", policy) { => World.send(); 7u64 }?
+    World.note_returned()
+    got
+}
+
+priv fn cut_run(policy: Policy) needs { std.sys.Fs, World } fails { std.sys.IoError } {
+    let _ = live(policy) catch { _ => fail std.sys.io(.Invalid, "/journal") }
+}
+
+/// After the crash, start again twice. The journal must open, and a step that returned to its
+/// caller before the crash must never send again.
+priv fn recovers_once() -> bool needs { std.sys.Fs, World } {
+    let before = World.sends()
+    let returned = World.returned() > 0
+    for _ in 0u64..2u64 {
+        match (try live(.Once)) {
+            .Ok(got) => { if got != 7 { return false } }
+            .Err(.InDoubt(name)) => { if returned || name != "send" { return false } }
+            .Err(_) => return false
+        }
+    }
+    World.sends() <= 1 && (!returned || World.sends() == before)
+}
+
+/// `.Retry` must always get there in the end, and still not repeat a step that returned.
+priv fn recovers_retry() -> bool needs { std.sys.Fs, World } {
+    let before = World.sends()
+    let returned = World.returned() > 0
+    for _ in 0u64..2u64 {
+        if (try live(.Retry)) != .Ok(7) { return false }
+    }
+    if returned { World.sends() == before } else { World.sends() <= before + 1 }
+}
+
+priv layer Target.Once: std.sim.CutSweepTarget needs { std.sys.Fs, World } {
+    fn setup() fails { std.sys.IoError } { World.reset() }
+    fn run() fails { std.sys.IoError } { cut_run(.Once)? }
+    fn verify() -> bool fails { std.sys.IoError } { recovers_once() }
+}
+
+priv layer Target.Retry: std.sim.CutSweepTarget needs { std.sys.Fs, World } {
+    fn setup() fails { std.sys.IoError } { World.reset() }
+    fn run() fails { std.sys.IoError } { cut_run(.Retry)? }
+    fn verify() -> bool fails { std.sys.IoError } { recovers_retry() }
+}
+
+test "a .Once step is sent at most once, wherever the power fails" {
+    provide { std.sim.SimDisk, std.sys.SimFs, World.Fake, Target.Once } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() > 0
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}
+
+test "a .Retry step finishes, wherever the power fails" {
+    provide { std.sim.SimDisk, std.sys.SimFs, World.Fake, Target.Retry } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline()
+        assert sweep.edges() > 0
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}
+
+test "a finished step returns its recorded result" {
+    provide { std.sys.MemFs, World.Fake } {
+        assert live(.Once)? == 7
+        assert live(.Once)? == 7
+        assert World.sends() == 1
+    }
+}
+
+priv fn time_out(policy: Policy) -> u64 needs { std.sys.Fs, World } fails { Halt, Outage } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    step(mut l, "send", policy) { => World.send(); fail Outage.TimedOut }?
+}
+
+test "a failed .Once step is in doubt afterwards" {
+    provide { std.sys.MemFs, World.Fake } {
+        let first = try { time_out(.Once)?; false } catch { Outage.TimedOut => true, _ => ? }
+        assert first
+        assert (try live(.Once)) == .Err(.InDoubt("send"))
+        assert World.sends() == 1
+    }
+}
+
+test "a failed .Retry step runs again" {
+    provide { std.sys.MemFs, World.Fake } {
+        let first = try { time_out(.Retry)?; false } catch { Outage.TimedOut => true, _ => ? }
+        assert first
+        assert live(.Retry)? == 7
+        assert World.sends() == 2
+    }
+}
+
+test "a step name works once per life, even after a failure" {
+    provide { std.sys.MemFs } {
+        let l = rise("/journal", "run")?
+        defer Life.rest(move l)?
+        assert step(mut l, "a", .Retry) { => 1u64 }? == 1
+        let again = try { step(mut l, "a", .Retry) { => 2u64 }?; false } catch { Halt.Reused(n) => n == "a", _ => ? }
+        assert again
+        let failed = try { step(mut l, "b", .Retry) { => if true { fail Outage.TimedOut }; 1u64 }?; false } catch { Outage.TimedOut => true, _ => ? }
+        assert failed
+        let after = try { step(mut l, "b", .Retry) { => 2u64 }?; false } catch { Halt.Reused(n) => n == "b", _ => ? }
+        assert after
+    }
+}
+
+/// A whole life with one step that returns `n`.
+priv fn record(run: str, name: str, n: u64) -> u64 needs { std.sys.Fs } fails { Halt } {
+    let l = rise("/journal", run)?
+    defer Life.rest(move l)?
+    step(mut l, name, .Once) { => n }?
+}
+
+test "a result that no longer fits its type is corrupt, not a default" {
+    provide { std.sys.MemFs } {
+        assert record("run", "a", 1)? == 1
+        let l = rise("/journal", "run")?
+        defer Life.rest(move l)?
+        let bad = try { step(mut l, "a", .Once) { => "text" }?; false } catch { Halt.Corrupt(n) => n == "a", _ => ? }
+        assert bad
+    }
+}
+
+test "runs and steps with similar names stay apart" {
+    provide { std.sys.MemFs } {
+        assert record("a", "bc", 1)? == 1
+        assert record("ab", "c", 2)? == 2
+        assert record("a", "b", 3)? == 3
+        assert record("a", "bc", 9)? == 1
+    }
+}
+
+/// The trap: a closure's failure leaves `short_try` by the function's own `fails`, past the `try`.
+priv fn short_try() -> bool needs { std.sys.Fs } fails { Halt, Outage } {
+    let l = rise("/journal", "short")?
+    defer Life.rest(move l)?
+    (try step(mut l, "a", .Retry) { => if true { fail Outage.TimedOut }; 1u64 }).is_err()
+}
+
+priv fn block_try() -> bool needs { std.sys.Fs } fails { Halt } {
+    let l = rise("/journal", "block")?
+    defer Life.rest(move l)?
+    try { step(mut l, "a", .Retry) { => if true { fail Outage.TimedOut }; 1u64 }?; false } catch {
+        Outage.TimedOut => true
+        _ => ?
+    }
+}
+
+test "only the block form of try catches a failure from op" {
+    provide { std.sys.MemFs } {
+        assert block_try()?
+        let escaped = try { let _ = short_try()?; false } catch { Outage.TimedOut => true, _ => ? }
+        assert escaped
+    }
+}
+
+test "a journal has one owner at a time" {
+    provide { std.sys.MemFs } {
+        let l = rise("/journal", "run")?
+        defer Life.rest(move l)?
+        let locked = try { Life.rest(rise("/journal", "other")?)?; false } catch { Halt.Store(e) => e == .Locked, _ => ? }
+        assert locked
+    }
+}

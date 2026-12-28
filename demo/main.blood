@@ -1,0 +1,22 @@
+/// Smoke program: uses the library from another package. The flex activation demo replaces it.
+namespace demo
+
+priv fn visit(dir: str) -> u64 needs { std.sys.Fs, std.sys.Stdio } fails { strigoi.Halt } {
+    let l = strigoi.rise(dir, "hello")?
+    defer strigoi.Life.rest(move l)?
+    strigoi.step(mut l, "greet", .Retry) { => std.sys.Stdio.eprintln("running greet"); 42u64 }?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { std.sys.Stdio.eprintln("usage: demo JOURNAL_DIR"); return 2 }
+        try {
+            let n = visit(args[0])?
+            std.sys.Stdio.eprintln("greet = $n")
+            0
+        } catch {
+            e => { std.sys.Stdio.eprintln("halted: $e"); 1 }
+        }
+    }
+}

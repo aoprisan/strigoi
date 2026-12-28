@@ -1,0 +1,7 @@
+/// Durable execution, embedded: a run that crashes can start again and skip its finished steps.
+Package {
+    name: "strigoi"
+    version: "0.1.0"
+    caps: [.Fs]
+    deps: [Dep { name: "kv", source: .Blood, caps: [.Fs] }]
+}

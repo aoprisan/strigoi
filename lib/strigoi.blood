@@ -1,0 +1,97 @@
+namespace strigoi
+
+/// What to do with a step that started in an earlier life but has no recorded result.
+@derive(Copy, Eq, Show)
+pub enum Policy {
+    /// Never run it again on our own: fail `Halt.InDoubt` and let someone find out what happened.
+    Once
+    /// Run it again. Only for work that is safe to repeat.
+    Retry
+}
+
+/// Why a run stopped. Each `str` is the step's name.
+@derive(Eq, Show)
+pub enum Halt {
+    /// A `.Once` step started but its result was never recorded. It may or may not have taken effect.
+    InDoubt(str)
+    /// This life already used the step's name. A result belongs to one step only.
+    Reused(str)
+    /// The recorded result doesn't decode as the type the step returns now.
+    Corrupt(str)
+    /// The journal could not be read or written.
+    Store(kv.Error)
+}
+
+/// One process's hold on a run: opened by [[strigoi.rise]], closed by [[strigoi.Life.rest]].
+pub linear struct Life {
+    priv db: kv.KvDb
+    priv run: str
+    priv seen: Set<str>
+}
+
+/// Opens the journal in `dir` for `run`. The directory is locked until the life rests, so a
+/// second process fails with `Halt.Store(.Locked)`.
+pub fn rise(dir: str, run: str) -> Life needs { std.sys.Fs } fails { Halt } {
+    let db = kv.KvDb.open_with(dir, kv.Config { durability: .Stable }) catch { e => fail Halt.Store(e) }
+    Life { db, run: run.clone(), seen: Set.new() }
+}
+
+/// Closes the journal. A life must rest on every path; `defer Life.rest(move l)?` covers them all.
+pub fn Life.rest(move l: Life) needs { std.sys.Fs } fails { Halt } {
+    let Life { db, .. } = move l
+    kv.KvDb.close(move db) catch { e => fail Halt.Store(e) }
+}
+
+/// Runs `op` and records its result, or returns the recorded result if an earlier life finished it.
+///
+/// The start is on disk before `op` runs, and the result is on disk before `step` returns. If `op`
+/// fails, the step stays started: a timeout doesn't prove that nothing happened.
+///
+/// Errors raised by `op` pass through unchanged, but only a `try` block sees them:
+/// `try { step(..)? } catch { .. }`. The short form `try step(..)` does not catch them.
+///
+/// It must stay `@inline`: a closure can't carry its `needs` into an ordinary function.
+@inline
+pub fn step<T: std.Json>(mut l: Life, name: str, policy: Policy, op: () -> T fails E) -> T needs { std.sys.Fs } fails { Halt, E } {
+    l.claim(name)?
+    match l.lookup(name, "done")? {
+        .Some(raw) => return std.json.decode_bytes<T>(raw) catch { _ => fail Halt.Corrupt(name.clone()) }
+        .None => {}
+    }
+    if policy == .Once && l.lookup(name, "started")?.is_some() { fail Halt.InDoubt(name.clone()) }
+    l.mark(name, "started", [])?
+    let value = op()?
+    let text = std.json.encode(value)
+    l.mark(name, "done", std.bytes.of_str(text))?
+    value
+}
+
+/// Takes `name` for this life. It stays taken even if the step then fails.
+priv fn Life.claim(mut l: Life, name: str) fails { Halt } {
+    if !l.seen.insert(name.clone()) { fail Halt.Reused(name.clone()) }
+}
+
+priv fn Life.lookup(mut l: Life, name: str, field: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Halt } {
+    let k = key_of(l.run, name, field)
+    l.db.get(k) catch { e => fail Halt.Store(e) }
+}
+
+/// On disk when it returns: `rise` opens the journal with `.Stable` writes.
+priv fn Life.mark(mut l: Life, name: str, field: str, val: [u8]) needs { std.sys.Fs } fails { Halt } {
+    let k = key_of(l.run, name, field)
+    l.db.put(k, val) catch { e => fail Halt.Store(e) }
+}
+
+/// Each part carries its length, so ("a", "bc") and ("ab", "c") can't share a key.
+priv fn key_of(run: str, name: str, field: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_part(mut out, run)
+    push_part(mut out, name)
+    push_part(mut out, field)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_part(mut out: std.bytes.Bytes, part: str) {
+    out.push_u32_be(part.len().to_u32())
+    out.push_str(part)
+}
