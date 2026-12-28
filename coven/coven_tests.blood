@@ -6,9 +6,9 @@ test "the coins add up, also when dealt twice" {
         defer strigoi.Crypt.seal(move c)?
         deal(mut c)?
         assert !adds_up(mut c)?
-        while round(mut c)? {}
+        watch(mut c)?
         deal(mut c)?
-        assert !round(mut c)?
+        watch(mut c)?
         assert adds_up(mut c)?
     }
 }

@@ -37,7 +37,7 @@ pub struct Tomb {
 /// one directory at different times.
 pub fn Crypt.open(dir: str) -> Crypt needs { std.sys.Fs } fails { Halt } {
     let db = open_journal(dir)?
-    let life = Life { db, root: [], seen: Set.new(), past: Map.new(), at: 0 }
+    let life = Life { db, root: [], seen: Set.new(), past: Map.new(), at: 0, dues: [] }
     Crypt { night: Night { life, actor: "", out: [] } }
 }
 
@@ -49,14 +49,14 @@ pub fn Crypt.seal(move c: Crypt) needs { std.sys.Fs } fails { Halt } {
 }
 
 /// Puts a letter in `to`'s mailbox, creating the actor if need be. The letter is on disk when this
-/// returns. `id` names the letter for good: sending the same id to the same actor again does nothing
-/// and returns false, so a sender that isn't sure can simply repeat itself.
-pub fn Crypt.send<M: std.Json>(mut c: Crypt, to: str, id: str, message: M) -> bool needs { std.sys.Fs } fails { Halt } {
+/// returns. Sending the same `id` to the same actor again does nothing and returns false, so a
+/// sender that isn't sure can simply repeat itself. Ids are kept until [[strigoi.Crypt.forget_ids]].
+pub fn Crypt.send<M: std.Json>(mut c: Crypt, to: str, id: str, message: M) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
     c.post(to, id, 0, std.bytes.of_str(std.json.encode(message)))?
 }
 
 /// Like [[strigoi.Crypt.send]], but the actor won't get the letter before `when`.
-pub fn Crypt.send_at<M: std.Json>(mut c: Crypt, to: str, id: str, when: std.time.Timestamp, message: M) -> bool needs { std.sys.Fs } fails { Halt } {
+pub fn Crypt.send_at<M: std.Json>(mut c: Crypt, to: str, id: str, when: std.time.Timestamp, message: M) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
     c.post(to, id, due_at(when), std.bytes.of_str(std.json.encode(message)))?
 }
 
@@ -71,12 +71,18 @@ pub fn Crypt.send_at<M: std.Json>(mut c: Crypt, to: str, id: str, when: std.time
 /// If `handle` fails, nothing changes and the letter stays next. An actor never skips a letter: a
 /// letter that can't be handled blocks it until the cause is fixed or the letter is staked.
 pub fn Crypt.wake<S: std.Json, M: std.Json>(mut c: Crypt, actor: str, start: S, handle: (mut Night, S, M) -> S fails E) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Halt, E } {
-    let .Some(slot) = c.pick(actor)? else { return false }
+    let begun = c.in_hand(actor)?
+    let slot = begun ?? c.head(actor)? ?? { return false }
+    if begun.is_none() && slot.due > due_at(std.sys.Clock.wall()) { return false }
     let raw = c.read(mail_key(actor, "mail", slot))? ?? { fail Halt.Corrupt(actor.clone()) }
     let message = std.json.decode_bytes<M>(raw) catch { _ => fail Halt.Corrupt(actor.clone()) }
     enter(mut c.night.life, night_root(actor, slot.seq))?
     c.night.actor = actor.clone()
     c.night.out = []
+    // A letter that did outside work is finished before another starts, even if an earlier one turns
+    // up meanwhile. So its first step also records that it began.
+    if begun.is_none() { c.night.life.dues = [kv.Entry { key: actor_key(actor, "hand"), value: slot_bytes(slot) }] }
+    errdefer { let _ = try c.hold(actor, slot) }
     let next = match c.read(actor_key(actor, "state"))? {
         .Some(kept) => {
             let state = std.json.decode_bytes<S>(kept) catch { _ => fail Halt.Corrupt(actor.clone()) }
@@ -91,7 +97,7 @@ pub fn Crypt.wake<S: std.Json, M: std.Json>(mut c: Crypt, actor: str, start: S, 
     forget(c.night.life.db, mut batch, night_root(actor, slot.seq))?
     let seqs: Map<str, u64> = Map.new()
     let out = std.mem.take(mut c.night.out)
-    for letter in out { c.put_letter(mut batch, mut seqs, letter)? }
+    for letter in out { let _ = c.put_letter(mut batch, mut seqs, letter)? }
     c.commit(batch)?
     true
 }
@@ -153,10 +159,11 @@ pub fn Crypt.visit<T>(mut c: Crypt, actor: str, fix: (mut Life) -> T fails E) ->
     fix(mut c.night.life)?
 }
 
-/// Sets aside the letter `actor` is stuck on, so that it can go on with the next. The letter and
-/// its steps are kept. Returns its number, for `unstake` or `burn`.
+/// Sets aside the letter `actor` is stuck on, or else its next one, so that it can go on without it.
+/// The letter and its steps are kept. Returns its number, for `unstake` or `burn`. Fails with
+/// `Halt.Unknown` if the mailbox is empty.
 pub fn Crypt.stake(mut c: Crypt, actor: str) -> u64 needs { std.sys.Fs } fails { Halt } {
-    let slot = c.in_hand(actor)? ?? { fail Halt.Unknown(actor.clone()) }
+    let slot = c.first(actor)? ?? { fail Halt.Unknown(actor.clone()) }
     let raw = c.read(mail_key(actor, "mail", slot))? ?? { fail Halt.Corrupt(actor.clone()) }
     let batch = kv.WriteBatch.new()
     batch.put(mail_key(actor, "staked", slot), raw)
@@ -197,6 +204,67 @@ pub fn Crypt.runs(c: Crypt) -> Vec<str> needs { std.sys.Fs } fails { Halt } {
     out
 }
 
+/// Forgets the ids of letters sent more than `older` ago, and returns how many. After that, sending
+/// such an id again delivers a second letter, so allow for the longest time a sender may take to
+/// repeat itself. The id of a letter that is still waiting or staked is always kept.
+///
+/// Letters sent with 0.2 have no date. They count as sent the first time this looks at them.
+pub fn Crypt.forget_ids(mut c: Crypt, older: std.time.Duration) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let now = due_at(std.sys.Clock.wall())
+    let limit: u64 = if older.ns > 0 { older.ns.to_u64() } else { 0 }
+    let gone: u64 = 0
+    let batch = kv.WriteBatch.new()
+    let at = c.actor_after(.None)?
+    while at is .Some(actor) {
+        for e in scan_journal(c.night.life.db, actor_key(actor, "seen"))? {
+            let r = std.bytes.Reader.new(e.value)
+            let sent = r.u64_be()
+            let slot = take_slot(mut r)
+            if sent is .Some(then) && slot is .Some(place) {
+                let old = then < now && now - then > limit
+                let here = c.read(mail_key(actor, "mail", place))?.is_some() || c.read(mail_key(actor, "staked", place))?.is_some()
+                if old && !here { batch.delete(e.key); gone += 1 }
+            } else {
+                batch.put(e.key, stamp_bytes(now, Slot { due: 0, seq: std.u64.MAX }))
+            }
+        }
+        at = c.actor_after(.Some(actor))?
+    }
+    c.commit(batch)?
+    gone
+}
+
+/// Keeps watch until nobody has a letter left. Whenever an actor has a letter due, `serve` gets its
+/// name and should [[strigoi.Crypt.wake]] it, returning what `wake` returned. Actors take turns, one
+/// letter each. When nothing is due, it sleeps until something is.
+///
+/// Nobody else can write to the crypt meanwhile, so an empty crypt means that all is done. An actor
+/// that keeps writing to itself with `tell_at` keeps the vigil going for good; kill it when you like.
+///
+/// If `serve` fails, the vigil ends with that error. To let the others go on, catch it in `serve`,
+/// [[strigoi.Crypt.stake]] the letter and return true. If `serve` returns false for an actor it
+/// doesn't know, the vigil fails with `Halt.Unknown`.
+pub fn Crypt.vigil(mut c: Crypt, serve: (mut Crypt, str) -> bool fails E) needs { std.sys.Fs, std.sys.Clock } fails { Halt, E } {
+    while true {
+        let woke = false
+        let soonest: Option<u64> = .None
+        let at = c.actor_after(.None)?
+        while at is .Some(actor) {
+            if c.due(actor)? {
+                if !serve(mut c, actor)? && c.due(actor)? { fail Halt.Unknown(actor.clone()) }
+                woke = true
+            } else if c.head(actor)? is .Some(slot) {
+                soonest = .Some(match soonest { .Some(s) if s < slot.due => s, _ => slot.due })
+            }
+            at = c.actor_after(.Some(actor))?
+        }
+        if !woke {
+            let .Some(until) = soonest else { return }
+            doze(until.to_i64())
+        }
+    }
+}
+
 /// Forgets a finished run. If its id is used again, every step runs again, `.Once` steps too. It
 /// won't bury a run with an unfinished step: that fails with `Halt.InDoubt`.
 pub fn Crypt.bury(mut c: Crypt, run: str) needs { std.sys.Fs } fails { Halt } {
@@ -211,16 +279,38 @@ pub fn Crypt.bury(mut c: Crypt, run: str) needs { std.sys.Fs } fails { Halt } {
 const ACTOR: u8 = 'A'
 const NIGHT: u8 = 'N'
 
-/// The letter to handle now. The choice is recorded before any work, so that a letter that began is
-/// finished before another starts, even if an earlier one turns up meanwhile.
-priv fn Crypt.pick(mut c: Crypt, actor: str) -> Option<Slot> needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
-    if c.in_hand(actor)? is .Some(slot) { return .Some(slot) }
-    let .Some(slot) = c.first(actor)? else { return .None }
-    if slot.due > due_at(std.sys.Clock.wall()) { return .None }
+/// Records that `actor` failed on this letter, so that it stays next.
+priv fn Crypt.hold(mut c: Crypt, actor: str, slot: Slot) needs { std.sys.Fs } fails { Halt } {
     let batch = kv.WriteBatch.new()
     batch.put(actor_key(actor, "hand"), slot_bytes(slot))
     c.commit(batch)?
-    .Some(slot)
+}
+
+/// Whether `actor` has a letter to handle now.
+priv fn Crypt.due(mut c: Crypt, actor: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    if c.in_hand(actor)?.is_some() { return true }
+    let .Some(slot) = c.head(actor)? else { return false }
+    slot.due <= due_at(std.sys.Clock.wall())
+}
+
+/// The actor after `last` on disk, or the first one. It skips from actor to actor, however
+/// much each of them keeps.
+priv fn Crypt.actor_after(c: Crypt, last: Option<str>) -> Option<str> needs { std.sys.Fs } fails { Halt } {
+    let from = std.bytes.Bytes.new()
+    from.push_byte(ACTOR)
+    if last is .Some(name) {
+        push_part(mut from, name)
+        // Past every field: those start with the first byte of a small length, 0.
+        from.push_byte(0xFF)
+    }
+    let key: Vec<u8> = []
+    let _ = c.night.life.db.db.scan_each_while(.Some(from.view_of()), .Some([ACTOR + 1]), { k, _ =>
+        key = k.to_vec()
+        false
+    }) catch { e => fail Halt.Store(e) }
+    if key.is_empty() { return .None }
+    let r = std.bytes.Reader.new(key[1..])
+    .Some(take_part(mut r) ?? { fail Halt.Corrupt("") })
 }
 
 priv fn Crypt.in_hand(mut c: Crypt, actor: str) -> Option<Slot> needs { std.sys.Fs } fails { Halt } {
@@ -232,6 +322,11 @@ priv fn Crypt.in_hand(mut c: Crypt, actor: str) -> Option<Slot> needs { std.sys.
 /// The letter in hand, or else the first in the mailbox, due or not.
 priv fn Crypt.first(mut c: Crypt, actor: str) -> Option<Slot> needs { std.sys.Fs } fails { Halt } {
     if c.in_hand(actor)? is .Some(slot) { return .Some(slot) }
+    c.head(actor)?
+}
+
+/// The first letter in the mailbox.
+priv fn Crypt.head(mut c: Crypt, actor: str) -> Option<Slot> needs { std.sys.Fs } fails { Halt } {
     let prefix = actor_key(actor, "mail")
     let found: Option<Slot> = .None
     let _ = c.night.life.db.db.scan_prefix_each_while(prefix, { k, _ =>
@@ -251,21 +346,21 @@ priv fn Crypt.staked_slot(c: Crypt, actor: str, number: u64) -> Slot needs { std
     fail Halt.Unknown("$actor #$number")
 }
 
-priv fn Crypt.post(mut c: Crypt, to: str, id: str, due: u64, move body: Vec<u8>) -> bool needs { std.sys.Fs } fails { Halt } {
+priv fn Crypt.post(mut c: Crypt, to: str, id: str, due: u64, move body: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
     let seen = std.bytes.Bytes.new()
     seen.push_bytes(actor_key(to, "seen"))
     push_part(mut seen, id)
     if c.read(seen)?.is_some() { return false }
     let batch = kv.WriteBatch.new()
-    batch.put(seen, [])
     let seqs: Map<str, u64> = Map.new()
-    c.put_letter(mut batch, mut seqs, Letter { to: to.clone(), due, body })?
+    let slot = c.put_letter(mut batch, mut seqs, Letter { to: to.clone(), due, body })?
+    batch.put(seen, stamp_bytes(due_at(std.sys.Clock.wall()), slot))
     c.commit(batch)?
     true
 }
 
-/// Adds a letter to `batch`. `seqs` holds the numbers this batch has already given out.
-priv fn Crypt.put_letter(mut c: Crypt, mut batch: kv.WriteBatch, mut seqs: Map<str, u64>, letter: Letter) needs { std.sys.Fs } fails { Halt } {
+/// Adds a letter to `batch` and returns its place. `seqs` holds the numbers this batch has already given out.
+priv fn Crypt.put_letter(mut c: Crypt, mut batch: kv.WriteBatch, mut seqs: Map<str, u64>, letter: Letter) -> Slot needs { std.sys.Fs } fails { Halt } {
     let seq: u64 = match seqs.lookup(letter.to) {
         .Some(n) => n
         .None => match c.read(actor_key(letter.to, "next"))? {
@@ -273,9 +368,11 @@ priv fn Crypt.put_letter(mut c: Crypt, mut batch: kv.WriteBatch, mut seqs: Map<s
             .None => 0
         }
     }
-    batch.put(mail_key(letter.to, "mail", Slot { due: letter.due, seq }), letter.body)
+    let slot = Slot { due: letter.due, seq }
+    batch.put(mail_key(letter.to, "mail", slot), letter.body)
     batch.put(actor_key(letter.to, "next"), place_bytes(seq + 1))
     seqs.insert(letter.to.clone(), seq + 1)
+    slot
 }
 
 priv fn Crypt.read(mut c: Crypt, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Halt } {
@@ -317,6 +414,14 @@ priv fn slot_bytes(slot: Slot) -> Vec<u8> {
     let out = std.bytes.Bytes.new()
     out.push_u64_be(slot.due)
     out.push_u64_be(slot.seq)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// When a letter was sent, and its place.
+priv fn stamp_bytes(sent: u64, slot: Slot) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_be(sent)
+    out.push_bytes(slot_bytes(slot))
     std.bytes.Bytes.into_vec(move out)
 }
 

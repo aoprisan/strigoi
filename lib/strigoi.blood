@@ -60,6 +60,8 @@ pub linear struct Life {
     priv past: Map<u64, str>
     /// The place of the next step.
     priv at: u64
+    /// Entries that go to disk with the next write.
+    priv dues: Vec<kv.Entry>
 }
 
 /// Opens the journal in `dir` for `run`. The directory is locked until the life rests, so a
@@ -69,7 +71,7 @@ pub fn rise(dir: str, run: str) -> Life needs { std.sys.Fs } fails { Halt } {
     errdefer { let _ = try close_journal(move db) }
     let root = run_root(run)
     let past = past_of(db, root)?
-    Life { db, root, seen: Set.new(), past, at: 0 }
+    Life { db, root, seen: Set.new(), past, at: 0, dues: [] }
 }
 
 /// Points a life at the run whose keys start with `root`, as if it had just risen.
@@ -78,6 +80,14 @@ priv fn enter(mut l: Life, move root: Vec<u8>) needs { std.sys.Fs } fails { Halt
     l.root = move root
     l.seen = Set.new()
     l.at = 0
+    l.dues = []
+}
+
+/// Writes `batch` as a whole, along with what the life still owes.
+priv fn Life.write(mut l: Life, mut batch: kv.WriteBatch) needs { std.sys.Fs } fails { Halt } {
+    for e in l.dues { batch.put(e.key, e.value) }
+    write_journal(mut l.db, batch)?
+    l.dues = []
 }
 
 priv fn past_of(db: Journal, root: [u8]) -> Map<u64, str> needs { std.sys.Fs } fails { Halt } {
@@ -150,7 +160,7 @@ pub fn haunt<T: std.Json, F>(mut l: Life, name: str, how: Haunting, op: () -> Re
         let batch = kv.WriteBatch.new()
         batch.put(key_of(l.root, name, "started"), place_bytes(at))
         batch.put(key_of(l.root, name, "tries"), std.bytes.of_str(std.json.encode(tried)))
-        write_journal(mut l.db, batch)?
+        l.write(mut batch)?
         match move op() {
             .Ok(value) => {
                 l.mark(name, "done", std.bytes.of_str(std.json.encode(value)))?
@@ -181,18 +191,19 @@ pub fn sleep_until(mut l: Life, name: str, deadline: std.time.Timestamp) needs {
             let batch = kv.WriteBatch.new()
             batch.put(key_of(l.root, name, "started"), place_bytes(at))
             batch.put(key_of(l.root, name, "until"), std.bytes.of_str(std.json.encode(deadline.ns)))
-            write_journal(mut l.db, batch)?
+            l.write(mut batch)?
             deadline.ns
         }
     }
-    while true {
-        let now = std.sys.Clock.wall()
-        if now.ns >= until { break }
-        let left = std.time.between(now, std.time.Timestamp { ns: until })
-        let minute = std.time.seconds(60)
-        std.sys.Clock.sleep(if left.ns < minute.ns { left } else { minute })
-    }
+    while std.sys.Clock.wall().ns < until { doze(until) }
     l.mark(name, "done", std.bytes.of_str(std.json.encode(until)))?
+}
+
+/// Sleeps towards `until` for at most a minute, since the wall clock may change meanwhile.
+priv fn doze(until: i64) needs { std.sys.Clock } {
+    let left = std.time.between(std.sys.Clock.wall(), std.time.Timestamp { ns: until })
+    let minute = std.time.seconds(60)
+    if left.ns > 0 { std.sys.Clock.sleep(if left.ns < minute.ns { left } else { minute }) }
 }
 
 /// Records `value` as the result of a step that started but never finished, once someone has found
@@ -207,7 +218,7 @@ pub fn Life.settle<T: std.Json>(mut l: Life, name: str, value: T) needs { std.sy
     let batch = kv.WriteBatch.new()
     batch.put(key_of(l.root, name, "done"), std.bytes.of_str(std.json.encode(value)))
     batch.put(key_of(l.root, name, "settled"), [])
-    write_journal(mut l.db, batch)?
+    l.write(mut batch)?
 }
 
 /// Forgets a step, so that a later life runs it again whatever its policy. Clear a `.Once` step only
@@ -221,7 +232,7 @@ pub fn Life.clear(mut l: Life, name: str) needs { std.sys.Fs } fails { Halt } {
     push_part(mut prefix, name)
     let batch = kv.WriteBatch.new()
     forget(l.db, mut batch, prefix)?
-    write_journal(mut l.db, batch)?
+    l.write(mut batch)?
 }
 
 /// An idempotency key to send with a step's request, so the other side can drop a repeat. It is 64
@@ -314,7 +325,7 @@ priv fn Life.lookup(mut l: Life, name: str, field: str) -> Option<Vec<u8>> needs
 priv fn Life.mark(mut l: Life, name: str, field: str, val: [u8]) needs { std.sys.Fs } fails { Halt } {
     let batch = kv.WriteBatch.new()
     batch.put(key_of(l.root, name, field), val)
-    write_journal(mut l.db, batch)?
+    l.write(mut batch)?
 }
 
 /// Adds a delete to `batch` for every key that starts with `prefix`.

@@ -33,7 +33,7 @@ Run it twice: the second run prints the receipt without charging again.
 Add this to `package.blood`, then run `blood pkg lock`:
 
 ```blood
-deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.2.0", path: "lib" }, caps: [.Fs, .Clock] }]
+deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.3.0", path: "lib" }, caps: [.Fs, .Clock] }]
 grants: [Grant { via: ["strigoi", "kv"], caps: [.Fs] }]
 ```
 
@@ -49,19 +49,26 @@ namespace app
 /// Counts knocks, and has the bell ring for each one.
 priv fn haunt_house(mut c: strigoi.Crypt) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { strigoi.Halt } {
     let _ = c.send("door", "knock 1", 1u64)?
-    while (c.wake("door", 0u64) { n, knocks, m: u64 => n.tell("bell", "ding"); knocks + m }?) {}
-    while (c.wake("bell", 0u64) { n, rung, sound: str =>
-        let _ = strigoi.step(mut n.life, "ring", .Once) { => std.sys.Stdio.eprintln(sound); true }?
-        rung + 1
-    }?) {}
+    c.vigil() { c, name =>
+        if name == "door" {
+            c.wake(name, 0u64) { n, knocks, m: u64 => n.tell("bell", "ding"); knocks + m }?
+        } else {
+            c.wake(name, 0u64) { n, rung, sound: str =>
+                let _ = strigoi.step(mut n.life, "ring", .Once) { => std.sys.Stdio.eprintln(sound); true }?
+                rung + 1
+            }?
+        }
+    }?
 }
 ```
 
 - **Each letter changes the state once.** The new state, the letters sent with `n.tell` and the end of this letter reach the disk in one write. After a crash, either all of it happened or none.
 - **The handler itself may run again** after a crash. Do outside work as steps of `n.life`, with the same promises as in a run.
-- **Sending twice is safe.** `c.send(actor, id, message)` ignores an id that this actor has already had, so a sender that isn't sure can repeat itself. `n.tell` needs no id.
+- **Sending twice is safe.** `c.send(actor, id, message)` ignores an id that this actor has already had, so a sender that isn't sure can repeat itself. Ids are kept until you call `c.forget_ids(older)`, which leaves those of waiting letters alone. `n.tell` needs no id.
 - **Letters come in order**, earliest due first, then as sent. `c.send_at` and `n.tell_at` hold one back until a given time. `c.stirs_at(actor)` says when to wake it next.
 - **A letter is never skipped.** If the handler fails or a step is in doubt, the letter stays and blocks its actor. Fix the cause, use `c.visit(actor)` to `settle` or `clear` its steps, or `c.stake(actor)` to set the letter aside. A staked letter can be put back with `unstake` or destroyed with `burn`.
+
+`c.vigil` runs the whole crypt: it gives everyone with a letter due a turn, sleeps until the next one is due, and returns when no letters are left. An actor that keeps writing to itself with `n.tell_at` keeps the vigil going for good. If one letter fails, the vigil ends with that error; to let the others go on, catch it, `stake` the letter and return true.
 
 One process owns a crypt and wakes one actor at a time. `c.look(actor)` reads a state and `c.tombs()` lists every actor.
 
@@ -89,7 +96,7 @@ $ ./tend settle journal charge '"ch_81"' --run order-1042
 charge: settled as "ch_81"
 ```
 
-`--actor NAME` in place of `--run` works on the letter that actor is stuck on. `clear`, `bury`, `tombs`, `stake`, `unstake` and `burn` do what the library calls of the same name do. The sexton can't check that a result has the type the step returns. If it hasn't, the next life halts with `Corrupt`, and you can settle it again.
+`--actor NAME` in place of `--run` works on the letter that actor is stuck on. `clear`, `bury`, `tombs`, `stake`, `unstake`, `burn` and `forget-ids` do what the library calls of the same name do. The sexton can't check that a result has the type the step returns. If it hasn't, the next life halts with `Corrupt`, and you can settle it again.
 
 ## What it guarantees
 
@@ -137,13 +144,13 @@ Tools for the person sorting it out:
 - **No secrets.** Step results are stored as plain JSON in the journal, unencrypted.
 - One process per journal directory, and one step or letter at a time. No distributed workers and no web UI.
 - Results must survive a trip through JSON. A NaN or infinite float doesn't: the step finishes, but the next life halts with `Corrupt`.
-- A journal grows until you `bury` finished runs with `Crypt.bury` or the sexton. A buried run's id starts over: its steps run again. The ids of letters are kept for good.
-- Every write waits for the disk twice.
+- A journal grows until you `bury` finished runs with `Crypt.bury` or the sexton. A buried run's id starts over: its steps run again. The ids of letters stay until you forget them with `forget_ids` or the sexton.
+- Every write waits for the disk twice. A step takes two writes, a sent letter one, and handling a letter one more on top of its steps.
 - `Life.key` inside a letter depends on the actor's name and the letter's number, so two crypts with the same actor names share keys.
 - `sleep_until` follows the wall clock. Setting the clock forward ends the wait early.
 - Keys from `l.key` use Blood's unaudited SHA-256. They are for spotting repeats, not for security.
 - The journal format can change in any version before 1.0.
-- 0.2 opens journals written by 0.1. Don't go back to 0.1 with one that 0.2 has opened: 0.1 doesn't record how much was acknowledged, so a later 0.2 could cut off results after a torn write.
+- 0.3 opens journals written by 0.2 and 0.1. Don't go back to 0.1 with one that a later version has opened: 0.1 doesn't record how much was acknowledged, so the later version could cut off results after a torn write.
 
 ## Development
 

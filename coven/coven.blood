@@ -16,21 +16,18 @@ pub struct Purse { pub kept: Vec<u64>, pub passed: u64 }
 priv fn members() -> Vec<str> { ["Ana", "Bogdan", "Crina", "Dragos", "Elena"] }
 
 /// Hands out the coins. Repeating it does nothing, since each letter has an id.
-priv fn deal(mut c: strigoi.Crypt) needs { std.sys.Fs } fails { strigoi.Halt } {
+priv fn deal(mut c: strigoi.Crypt) needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt } {
     let all = members()
     for number in 0u64..COINS {
         let _ = c.send(all[number % all.len()], "coin $number", Coin { number, left: HANDS })?
     }
 }
 
-/// Lets every member handle one letter. Returns false once nobody has any.
-priv fn round(mut c: strigoi.Crypt) -> bool needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt } {
-    let busy = false
-    for name in members() {
-        let woke = c.wake(name, Purse { kept: [], passed: 0 }) { n, p, m: Coin => take(mut n, p, m) }?
-        if woke { busy = true }
-    }
-    busy
+/// Keeps watch until every coin has come to rest.
+priv fn watch(mut c: strigoi.Crypt) needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt } {
+    c.vigil() { c, name =>
+        c.wake(name, Purse { kept: [], passed: 0 }) { n, p, m: Coin => take(mut n, p, m) }?
+    }?
 }
 
 /// Passes the coin on, or keeps it when it has been passed on often enough.

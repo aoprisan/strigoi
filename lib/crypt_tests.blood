@@ -168,7 +168,7 @@ test "a staked letter lets the next one through, and can come back or burn" {
         defer Crypt.seal(move c)?
         let _ = c.send("scribe", "1", "bad")?
         let _ = c.send("scribe", "2", "b")?
-        assert (try c.stake("scribe")) == .Err(.Unknown("scribe"))
+        assert (try c.stake("nobody")) == .Err(.Unknown("nobody"))
         assert wake_fails(mut c)?
         let number = c.stake("scribe")?
         assert wake_fussy(mut c)?
@@ -199,6 +199,22 @@ test "a letter that began is finished before an earlier one starts" {
         std.sys.Clock.Test.advance(std.time.seconds(100))
         let _ = c.send_at("scribe", "dated", at(50), "bad")?
         assert wake_fails(mut c)?
+        let _ = c.send("scribe", "plain", "b")?
+        while wake_scribe(mut c)? {}
+        assert c.look<str>("scribe")? == .Some("badb")
+    }
+}
+
+test "a letter that failed before any step also stays next" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        let _ = c.send_at("scribe", "dated", at(50), "bad")?
+        let failed = try {
+            c.wake("scribe", "") { _, s, m: str => if m == "bad" { fail Outage.TimedOut }; s.clone() }?
+        } catch { Outage.TimedOut => true, _ => ? }
+        assert failed
         let _ = c.send("scribe", "plain", "b")?
         while wake_scribe(mut c)? {}
         assert c.look<str>("scribe")? == .Some("badb")
@@ -357,5 +373,120 @@ test "crashing doesn't win haunt more tries, wherever the power fails" {
         assert sweep.baseline() && sweep.edges() > 0
         assert sweep.first_bad() == (0, false)
         assert sweep.passed()
+    }
+}
+
+test "a letter's first step also records that the letter began" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        let _ = c.send("scribe", "1", 1u64)?
+        let hand = actor_key("scribe", "hand")
+        let seen: Vec<bool> = []
+        assert c.wake("scribe", 0u64) { n, s, m: u64 =>
+            seen.push(read_journal(mut n.life.db, hand)?.is_some())
+            let _ = step(mut n.life, "send", .Once) { => World.send(); true }?
+            seen.push(read_journal(mut n.life.db, hand)?.is_some())
+            s + m
+        }?
+        assert seen == [false, true]
+        assert read_journal(mut c.night.life.db, hand)?.is_none()
+    }
+}
+
+/// Serves "scribe", "Ana" and "" with the same handler, and writes down who was awake.
+priv fn serve_all(mut c: Crypt, name: str, mut log: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    if name != "scribe" && name != "Ana" && name != "" { return false }
+    log.push(name.clone())
+    c.wake(name, 0u64) { n, s, m: u64 =>
+        if m > 1 { n.tell(n.actor(), m - 1) }
+        s + m
+    }?
+}
+
+test "a vigil gives everyone a turn and ends when all is done" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        let log: Vec<str> = []
+        c.vigil() { c, name => serve_all(mut c, name, mut log)? }?
+        assert log.is_empty()
+        for name in ["scribe", "Ana", ""] { let _ = c.send(name, "1", 3u64)? }
+        c.vigil() { c, name => serve_all(mut c, name, mut log)? }?
+        assert log == ["", "Ana", "scribe", "", "Ana", "scribe", "", "Ana", "scribe"]
+        assert c.look<u64>("Ana")? == .Some(6)
+    }
+}
+
+test "a vigil sleeps until the next letter is due" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        let log: Vec<str> = []
+        let _ = c.send_at("Ana", "1", at(500), 1u64)?
+        let _ = c.send_at("scribe", "1", at(90), 1u64)?
+        c.vigil() { c, name => log.push("$name ${std.sys.Clock.wall().ns / 1_000_000_000}"); serve_all(mut c, name, mut [])? }?
+        assert log == ["scribe 90", "Ana 500"]
+        assert std.sys.Clock.wall() == at(500)
+    }
+}
+
+test "a vigil refuses to spin on an actor nobody serves" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        let _ = c.send("stranger", "1", 1u64)?
+        let log: Vec<str> = []
+        let end = try c.vigil() { c, name => serve_all(mut c, name, mut log)? }
+        assert end == .Err(.Unknown("stranger"))
+    }
+}
+
+test "a vigil can stake what fails and go on" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        let _ = c.send("scribe", "1", "bad")?
+        let _ = c.send("scribe", "2", "b")?
+        let staked: Vec<u64> = []
+        c.vigil() { c, name =>
+            if name == "other" { c.wake(name, 0u64) { _, s, m: u64 => s + m }? }
+            else if wake_or_fail(mut c)? { true }
+            else { staked.push(c.stake(name)?); true }
+        }?
+        assert staked == [0u64]
+        assert c.look<str>("scribe")? == .Some("b")
+        assert c.look<u64>("other")? == .Some(1)
+    }
+}
+
+priv fn wake_or_fail(mut c: Crypt) -> bool needs { std.sys.Fs, std.sys.Clock, World } fails { Halt } {
+    try { wake_fussy(mut c)? } catch { Outage.TimedOut => false, _ => ? }
+}
+
+test "old ids are forgotten, but not those of letters still here" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        let day = std.time.seconds(86_400)
+        let _ = c.send("a", "done", 1u64)?
+        assert wake_sum(mut c, "a")?
+        let _ = c.send("a", "staked", 1u64)?
+        let _ = c.stake("a")?
+        let _ = c.send_at("a", "waiting", at(900_000), 1u64)?
+        // As 0.2 wrote it.
+        let batch = kv.WriteBatch.new()
+        let undated = std.bytes.Bytes.new()
+        undated.push_bytes(actor_key("a", "seen"))
+        push_part(mut undated, "undated")
+        batch.put(undated, [])
+        write_journal(mut c.night.life.db, batch)?
+        assert c.forget_ids(day)? == 0
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        let _ = c.send("a", "fresh", 1u64)?
+        assert !c.send("a", "done", 1u64)?
+        assert c.forget_ids(day)? == 2
+        for id in ["staked", "waiting", "fresh"] { assert !c.send("a", id, 1u64)? }
+        for id in ["done", "undated"] { assert c.send("a", id, 1u64)? }
     }
 }
