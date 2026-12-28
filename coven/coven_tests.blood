@@ -1,0 +1,14 @@
+namespace coven
+
+test "the coins add up, also when dealt twice" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let c = strigoi.Crypt.open("/coven")?
+        defer strigoi.Crypt.seal(move c)?
+        deal(mut c)?
+        assert !adds_up(mut c)?
+        while round(mut c)? {}
+        deal(mut c)?
+        assert !round(mut c)?
+        assert adds_up(mut c)?
+    }
+}

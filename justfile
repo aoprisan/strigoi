@@ -20,3 +20,12 @@ demo:
     trap 'rm -rf "${out:?}"' EXIT
     blood build demo.main -o "$out/demo"
     demo/crash.sh "$out/demo"
+
+# Kill a coven of actors up to 20 times, then check that every coin is still there.
+hunt:
+    #!/usr/bin/env sh
+    set -eu
+    out=$(mktemp -d)
+    trap 'rm -rf "${out:?}"' EXIT
+    blood build coven.main -o "$out/coven"
+    coven/hunt.sh "$out/coven"
