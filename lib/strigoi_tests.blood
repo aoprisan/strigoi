@@ -393,3 +393,142 @@ test "clear survives a power cut at any write" {
         assert sweep.passed()
     }
 }
+
+/// One life that asks to wait `secs` from now, then stops.
+priv fn nap(secs: i64) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    sleep_until(mut l, "nap", std.time.Timestamp { ns: std.sys.Clock.wall().ns + std.time.seconds(secs).ns })?
+}
+
+/// Freezes the disk once `after_ns` is reached. The wait runs on, but what it leaves on disk is what
+/// a process that died at that moment would leave.
+priv layer Clock.Dying(after_ns: i64): std.sys.Clock needs { std.sys.Clock, std.sim.Disk } {
+    fn sleep(d: std.time.Duration) {
+        std.sys.Clock.sleep(d)
+        if std.sys.Clock.wall().ns >= after_ns { let _ = try std.sim.Disk.run(std.sim.SimOp.Cut { at: 1, before: true }) }
+    }
+    ..
+}
+
+test "sleep_until waits until its deadline, once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let start = std.sys.Clock.wall().ns
+        nap(3600)?
+        assert std.sys.Clock.wall().ns - start == std.time.seconds(3600).ns
+        nap(3600)?
+        assert std.sys.Clock.wall().ns - start == std.time.seconds(3600).ns
+        assert traces()? == [Trace { name: "nap", at: 0, state: .Done }]
+    }
+}
+
+test "a deadline in the past doesn't wait" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        let start = std.sys.Clock.wall().ns
+        nap(-50)?
+        assert std.sys.Clock.wall().ns == start
+    }
+}
+
+test "after a crash mid-wait, a restart waits only for the time left" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let start = std.sys.Clock.wall().ns
+        let hour = std.time.seconds(3600).ns
+        let died = provide { Clock.Dying(start + std.time.seconds(1200).ns) } { (try nap(3600)).is_err() }
+        assert died
+        let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: 0 })?
+        std.sys.Clock.Test.reset()
+        std.sys.Clock.Test.advance(std.time.Duration { ns: start + std.time.seconds(1500).ns })
+        let back = std.sys.Clock.wall().ns
+        // The restart asks for an hour from now; the recorded deadline wins.
+        nap(3600)?
+        assert std.sys.Clock.wall().ns == start + hour
+        assert std.sys.Clock.wall().ns - back == std.time.seconds(2100).ns
+    }
+}
+
+test "a restart after the deadline doesn't wait" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test } {
+        let start = std.sys.Clock.wall().ns
+        let died = provide { Clock.Dying(start) } { (try nap(3600)).is_err() }
+        assert died
+        let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed: 0 })?
+        std.sys.Clock.Test.advance(std.time.seconds(7200))
+        let back = std.sys.Clock.wall().ns
+        nap(3600)?
+        assert std.sys.Clock.wall().ns == back
+    }
+}
+
+/// Wherever the power fails, a wait never ends early, and one that ended doesn't start again.
+priv layer Target.Nap: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, std.sys.Clock.TestControl, World } {
+    fn setup() fails { std.sys.IoError } {
+        World.reset()
+        std.sys.Clock.TestControl.reset()
+    }
+    fn run() fails { std.sys.IoError } {
+        nap(600) catch { _ => fail std.sys.io(.Invalid, "/journal") }
+        World.note_returned()
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let back = std.sys.Clock.now()
+        if (try nap(600)) is .Err(_) { return false }
+        let end = std.sys.Clock.now()
+        let deadline = std.time.seconds(600).ns.to_u64()
+        // Either the first deadline was recorded, or nothing was and the restart set its own.
+        let on_time = end == std.num.max(back, deadline) || end == back + deadline
+        on_time && (World.returned() == 0 || end == back)
+    }
+}
+
+test "a wait survives a power cut at any write" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, World.Fake, Target.Nap } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 0
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}
+
+test "a wait can be cleared to take a new deadline, or settled to skip it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        nap(100)?
+        clear("nap")?
+        let start = std.sys.Clock.wall().ns
+        nap(200)?
+        assert std.sys.Clock.wall().ns - start == std.time.seconds(200).ns
+        clear("nap")?
+        assert traces()?.is_empty()
+        // Started but unfinished, as a crash during the wait leaves it.
+        let broke = try { break_off("nap")?; false } catch { Outage.TimedOut => true, _ => ? }
+        assert broke
+        settle("nap", 0)?
+        let before = std.sys.Clock.wall().ns
+        nap(300)?
+        assert std.sys.Clock.wall().ns == before
+    }
+}
+
+/// Starts a step and fails inside it.
+priv fn break_off(name: str) needs { std.sys.Fs } fails { Halt, Outage } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    let _ = step(mut l, name, .Once) { => if true { fail Outage.TimedOut }; 1u64 }?
+}
+
+/// Runs a minute ahead during every sleep, as after a suspend or a clock correction.
+priv layer Clock.Jumpy: std.sys.Clock needs { std.sys.Clock } {
+    fn sleep(d: std.time.Duration) {
+        std.sys.Clock.sleep(d)
+        std.sys.Clock.sleep(std.time.seconds(60))
+    }
+    ..
+}
+
+test "a long wait notices when the clock jumps" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        provide { Clock.Jumpy } { nap(7200)? }
+        assert std.sys.Clock.now() == std.time.seconds(7200).ns.to_u64()
+    }
+}

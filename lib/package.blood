@@ -3,5 +3,6 @@ Package {
     name: "strigoi"
     version: "0.1.0"
     caps: [.Fs]
+    test_caps: [.Clock]
     deps: [Dep { name: "kv", source: .Blood, caps: [.Fs] }]
 }

@@ -103,6 +103,37 @@ pub fn step<T: std.Json>(mut l: Life, name: str, policy: Policy, op: () -> T fai
     value
 }
 
+/// Waits until `deadline`, as a step called `name`. The first life to get here records its deadline;
+/// later lives wait for that one and ignore their own, so a restart waits only for the time left,
+/// and not at all if the deadline has passed.
+///
+/// `settle` it with any value to skip the wait, or `clear` it to set a new deadline.
+///
+/// It follows the wall clock, since a monotonic clock doesn't survive a reboot. It wakes at least
+/// once a minute to read the clock again, so it notices a clock change or a suspend.
+pub fn sleep_until(mut l: Life, name: str, deadline: std.time.Timestamp) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let at = l.claim(name)?
+    if l.lookup(name, "done")?.is_some() { return }
+    let until = match l.lookup(name, "until")? {
+        .Some(raw) => std.json.decode_bytes<i64>(raw) catch { _ => fail Halt.Corrupt(name.clone()) }
+        .None => {
+            let batch = kv.WriteBatch.new()
+            batch.put(key_of(l.run, name, "started"), place_bytes(at))
+            batch.put(key_of(l.run, name, "until"), std.bytes.of_str(std.json.encode(deadline.ns)))
+            l.db.write_batch(batch) catch { e => fail Halt.Store(e) }
+            deadline.ns
+        }
+    }
+    while true {
+        let now = std.sys.Clock.wall()
+        if now.ns >= until { break }
+        let left = std.time.between(now, std.time.Timestamp { ns: until })
+        let minute = std.time.seconds(60)
+        std.sys.Clock.sleep(if left.ns < minute.ns { left } else { minute })
+    }
+    l.mark(name, "done", std.bytes.of_str(std.json.encode(until)))?
+}
+
 /// Records `value` as the result of a step that started but never finished, once someone has found
 /// out what really happened. A later life then returns it without running the step. The value must
 /// encode as the type the step returns; settle again to correct it.
@@ -128,6 +159,7 @@ pub fn Life.clear(mut l: Life, name: str) needs { std.sys.Fs } fails { Halt } {
     batch.delete(key_of(l.run, name, "started"))
     batch.delete(key_of(l.run, name, "done"))
     batch.delete(key_of(l.run, name, "settled"))
+    batch.delete(key_of(l.run, name, "until"))
     l.db.write_batch(batch) catch { e => fail Halt.Store(e) }
 }
 
@@ -156,9 +188,7 @@ priv fn Life.claim(mut l: Life, name: str) -> u64 needs { std.sys.Fs } fails { H
 }
 
 priv fn Life.begin(mut l: Life, name: str, at: u64) needs { std.sys.Fs } fails { Halt } {
-    let place = std.bytes.Bytes.new()
-    place.push_u64_be(at)
-    l.mark(name, "started", place)?
+    l.mark(name, "started", place_bytes(at))?
 }
 
 priv fn Life.place_of(mut l: Life, name: str) -> Option<u64> needs { std.sys.Fs } fails { Halt } {
@@ -171,6 +201,12 @@ priv fn Life.state_of(mut l: Life, name: str) -> Option<State> needs { std.sys.F
     if l.lookup(name, "settled")?.is_some() { return .Some(.Settled) }
     if l.lookup(name, "done")?.is_some() { return .Some(.Done) }
     .Some(.Started)
+}
+
+priv fn place_bytes(at: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_be(at)
+    std.bytes.Bytes.into_vec(move out)
 }
 
 priv fn place_from(raw: [u8]) -> Option<u64> {
@@ -195,7 +231,7 @@ priv fn read_traces(db: kv.KvDb, run: str) -> Vec<Trace> needs { std.sys.Fs } fa
             out.push(Trace { name, at, state: .Started })
         } else if field == "done" {
             let _ = done.insert(name)
-        } else {
+        } else if field == "settled" {
             let _ = settled.insert(name)
         }
     }
