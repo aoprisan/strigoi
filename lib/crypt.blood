@@ -1,0 +1,327 @@
+namespace strigoi
+
+/// A journal that holds actors: named states, each with a mailbox. An actor has no thread. It lies
+/// still until [[strigoi.Crypt.wake]] hands it its next letter, and a crash can't kill it, because
+/// it was never anywhere but on disk.
+///
+/// One process owns a crypt, and it wakes one actor at a time.
+pub linear struct Crypt { priv night: Night }
+
+/// What an actor sees while it handles one letter.
+pub linear struct Night {
+    /// Steps for this letter's outside work. They belong to the letter and go when it is done.
+    pub life: Life
+    priv actor: str
+    priv out: Vec<Letter>
+}
+
+priv struct Letter { priv to: str, priv due: u64, priv body: Vec<u8> }
+
+/// A letter's place in its mailbox: earliest due first, then in the order sent.
+@derive(Copy, Eq, Show)
+priv struct Slot { priv due: u64, priv seq: u64 }
+
+/// An actor as an operator sees it.
+@derive(Eq, Show)
+pub struct Tomb {
+    pub name: str
+    /// The state as JSON, or `.None` before the first letter is done.
+    pub state: Option<str>
+    /// Letters waiting, including the one in hand and those not due yet.
+    pub waiting: u64
+    /// Letters set aside with [[strigoi.Crypt.stake]].
+    pub staked: Vec<u64>
+}
+
+/// Opens the crypt in `dir`. It locks the directory, as [[strigoi.rise]] does, and the two can share
+/// one directory at different times.
+pub fn Crypt.open(dir: str) -> Crypt needs { std.sys.Fs } fails { Halt } {
+    let db = open_journal(dir)?
+    let life = Life { db, root: [], seen: Set.new(), past: Map.new(), at: 0 }
+    Crypt { night: Night { life, actor: "", out: [] } }
+}
+
+/// Closes the crypt. The actors keep.
+pub fn Crypt.seal(move c: Crypt) needs { std.sys.Fs } fails { Halt } {
+    let Crypt { night } = move c
+    let Night { life, .. } = move night
+    Life.rest(move life)?
+}
+
+/// Puts a letter in `to`'s mailbox, creating the actor if need be. The letter is on disk when this
+/// returns. `id` names the letter for good: sending the same id to the same actor again does nothing
+/// and returns false, so a sender that isn't sure can simply repeat itself.
+pub fn Crypt.send<M: std.Json>(mut c: Crypt, to: str, id: str, message: M) -> bool needs { std.sys.Fs } fails { Halt } {
+    c.post(to, id, 0, std.bytes.of_str(std.json.encode(message)))?
+}
+
+/// Like [[strigoi.Crypt.send]], but the actor won't get the letter before `when`.
+pub fn Crypt.send_at<M: std.Json>(mut c: Crypt, to: str, id: str, when: std.time.Timestamp, message: M) -> bool needs { std.sys.Fs } fails { Halt } {
+    c.post(to, id, due_at(when), std.bytes.of_str(std.json.encode(message)))?
+}
+
+/// Hands `actor` its next letter. Returns false if none is due.
+///
+/// `handle` gets the actor's state (`start`, if it has none yet) and the letter, and returns the new
+/// state. The new state, the letters it sent with `tell` and the end of this letter reach the disk
+/// in one write. So each letter changes the state once, however often the process dies on the way.
+///
+/// `handle` itself may run again after a crash. Do outside work through `step(mut n.life, ..)`.
+///
+/// If `handle` fails, nothing changes and the letter stays next. An actor never skips a letter: a
+/// letter that can't be handled blocks it until the cause is fixed or the letter is staked.
+pub fn Crypt.wake<S: std.Json, M: std.Json>(mut c: Crypt, actor: str, start: S, handle: (mut Night, S, M) -> S fails E) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Halt, E } {
+    let .Some(slot) = c.pick(actor)? else { return false }
+    let raw = c.read(mail_key(actor, "mail", slot))? ?? { fail Halt.Corrupt(actor.clone()) }
+    let message = std.json.decode_bytes<M>(raw) catch { _ => fail Halt.Corrupt(actor.clone()) }
+    enter(mut c.night.life, night_root(actor, slot.seq))?
+    c.night.actor = actor.clone()
+    c.night.out = []
+    let next = match c.read(actor_key(actor, "state"))? {
+        .Some(kept) => {
+            let state = std.json.decode_bytes<S>(kept) catch { _ => fail Halt.Corrupt(actor.clone()) }
+            handle(mut c.night, state, message)?
+        }
+        .None => handle(mut c.night, start, message)?
+    }
+    let batch = kv.WriteBatch.new()
+    batch.put(actor_key(actor, "state"), std.bytes.of_str(std.json.encode(next)))
+    batch.delete(mail_key(actor, "mail", slot))
+    batch.delete(actor_key(actor, "hand"))
+    forget(c.night.life.db, mut batch, night_root(actor, slot.seq))?
+    let seqs: Map<str, u64> = Map.new()
+    let out = std.mem.take(mut c.night.out)
+    for letter in out { c.put_letter(mut batch, mut seqs, letter)? }
+    c.commit(batch)?
+    true
+}
+
+/// Sends a letter when the current one is done, or not at all if it isn't. It needs no id.
+pub fn Night.tell<M: std.Json>(mut n: Night, to: str, message: M) {
+    n.out.push(Letter { to: to.clone(), due: 0, body: std.bytes.of_str(std.json.encode(message)) })
+}
+
+/// Like [[strigoi.Night.tell]], but not to be opened before `when`. Tell yourself, for a timer.
+pub fn Night.tell_at<M: std.Json>(mut n: Night, to: str, when: std.time.Timestamp, message: M) {
+    n.out.push(Letter { to: to.clone(), due: due_at(when), body: std.bytes.of_str(std.json.encode(message)) })
+}
+
+/// The name of the actor that is awake.
+pub fn Night.actor(n: Night) -> str { n.actor.clone() }
+
+/// An actor's state, or `.None` before its first letter is done.
+pub fn Crypt.look<S: std.Json>(mut c: Crypt, actor: str) -> Option<S> needs { std.sys.Fs } fails { Halt } {
+    let .Some(raw) = c.read(actor_key(actor, "state"))? else { return .None }
+    .Some(std.json.decode_bytes<S>(raw) catch { _ => fail Halt.Corrupt(actor.clone()) })
+}
+
+/// When `actor` next has something to do. A time in the past means now; `.None` means never, until
+/// someone writes to it.
+pub fn Crypt.stirs_at(mut c: Crypt, actor: str) -> Option<std.time.Timestamp> needs { std.sys.Fs } fails { Halt } {
+    let .Some(slot) = c.first(actor)? else { return .None }
+    .Some(std.time.Timestamp { ns: slot.due.to_i64() })
+}
+
+/// Every actor in the crypt, by name.
+pub fn Crypt.tombs(c: Crypt) -> Vec<Tomb> needs { std.sys.Fs } fails { Halt } {
+    let out: Vec<Tomb> = []
+    for e in scan_journal(c.night.life.db, [ACTOR])? {
+        let r = std.bytes.Reader.new(e.key[1..])
+        let name = take_part(mut r) ?? { fail Halt.Corrupt("") }
+        let field = take_part(mut r) ?? { fail Halt.Corrupt(name) }
+        let here = out.len() > 0 && out[out.len() - 1].name == name
+        if !here { out.push(Tomb { name: name.clone(), state: .None, waiting: 0, staked: [] }) }
+        let i = out.len() - 1
+        if field == "state" {
+            out[i].state = .Some(std.bytes.to_str(e.value) catch { _ => fail Halt.Corrupt(name) })
+        } else if field == "mail" {
+            out[i].waiting += 1
+        } else if field == "staked" {
+            let slot = take_slot(mut r) ?? { fail Halt.Corrupt(name) }
+            out[i].staked.push(slot.seq)
+        }
+    }
+    out.sort_by { a, b => std.text.cmp(a.name, b.name) }
+    out
+}
+
+/// Opens the letter `actor` is stuck on, to look at its steps or to settle or clear one. Fails with
+/// `Halt.Unknown` if the actor has no letter in hand.
+pub fn Crypt.visit<T>(mut c: Crypt, actor: str, fix: (mut Life) -> T fails E) -> T needs { std.sys.Fs } fails { Halt, E } {
+    let slot = c.in_hand(actor)? ?? { fail Halt.Unknown(actor.clone()) }
+    enter(mut c.night.life, night_root(actor, slot.seq))?
+    fix(mut c.night.life)?
+}
+
+/// Sets aside the letter `actor` is stuck on, so that it can go on with the next. The letter and
+/// its steps are kept. Returns its number, for `unstake` or `burn`.
+pub fn Crypt.stake(mut c: Crypt, actor: str) -> u64 needs { std.sys.Fs } fails { Halt } {
+    let slot = c.in_hand(actor)? ?? { fail Halt.Unknown(actor.clone()) }
+    let raw = c.read(mail_key(actor, "mail", slot))? ?? { fail Halt.Corrupt(actor.clone()) }
+    let batch = kv.WriteBatch.new()
+    batch.put(mail_key(actor, "staked", slot), raw)
+    batch.delete(mail_key(actor, "mail", slot))
+    batch.delete(actor_key(actor, "hand"))
+    c.commit(batch)?
+    slot.seq
+}
+
+/// Puts a staked letter back in its old place in the mailbox. It carries on from its recorded steps.
+pub fn Crypt.unstake(mut c: Crypt, actor: str, number: u64) needs { std.sys.Fs } fails { Halt } {
+    let slot = c.staked_slot(actor, number)?
+    let raw = c.read(mail_key(actor, "staked", slot))? ?? { fail Halt.Corrupt(actor.clone()) }
+    let batch = kv.WriteBatch.new()
+    batch.put(mail_key(actor, "mail", slot), raw)
+    batch.delete(mail_key(actor, "staked", slot))
+    c.commit(batch)?
+}
+
+/// Destroys a staked letter and its steps.
+pub fn Crypt.burn(mut c: Crypt, actor: str, number: u64) needs { std.sys.Fs } fails { Halt } {
+    let slot = c.staked_slot(actor, number)?
+    let batch = kv.WriteBatch.new()
+    batch.delete(mail_key(actor, "staked", slot))
+    forget(c.night.life.db, mut batch, night_root(actor, slot.seq))?
+    c.commit(batch)?
+}
+
+/// The ids of the ordinary runs in this journal, made with [[strigoi.rise]].
+pub fn Crypt.runs(c: Crypt) -> Vec<str> needs { std.sys.Fs } fails { Halt } {
+    let out: Vec<str> = []
+    for e in scan_journal(c.night.life.db, [0u8])? {
+        let r = std.bytes.Reader.new(e.key)
+        let run = take_part(mut r) ?? { fail Halt.Corrupt("") }
+        if !out.contains(run) { out.push(run) }
+    }
+    out.sort()
+    out
+}
+
+/// Forgets a finished run. If its id is used again, every step runs again, `.Once` steps too. It
+/// won't bury a run with an unfinished step: that fails with `Halt.InDoubt`.
+pub fn Crypt.bury(mut c: Crypt, run: str) needs { std.sys.Fs } fails { Halt } {
+    let traces = read_traces(c.night.life.db, run_root(run))?
+    if traces.is_empty() { fail Halt.Unknown(run.clone()) }
+    for t in traces { if t.state == .Started { fail Halt.InDoubt(t.name.clone()) } }
+    let batch = kv.WriteBatch.new()
+    forget(c.night.life.db, mut batch, run_root(run))?
+    c.commit(batch)?
+}
+
+const ACTOR: u8 = 'A'
+const NIGHT: u8 = 'N'
+
+/// The letter to handle now. The choice is recorded before any work, so that a letter that began is
+/// finished before another starts, even if an earlier one turns up meanwhile.
+priv fn Crypt.pick(mut c: Crypt, actor: str) -> Option<Slot> needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    if c.in_hand(actor)? is .Some(slot) { return .Some(slot) }
+    let .Some(slot) = c.first(actor)? else { return .None }
+    if slot.due > due_at(std.sys.Clock.wall()) { return .None }
+    let batch = kv.WriteBatch.new()
+    batch.put(actor_key(actor, "hand"), slot_bytes(slot))
+    c.commit(batch)?
+    .Some(slot)
+}
+
+priv fn Crypt.in_hand(mut c: Crypt, actor: str) -> Option<Slot> needs { std.sys.Fs } fails { Halt } {
+    let .Some(raw) = c.read(actor_key(actor, "hand"))? else { return .None }
+    let r = std.bytes.Reader.new(raw)
+    .Some(take_slot(mut r) ?? { fail Halt.Corrupt(actor.clone()) })
+}
+
+/// The letter in hand, or else the first in the mailbox, due or not.
+priv fn Crypt.first(mut c: Crypt, actor: str) -> Option<Slot> needs { std.sys.Fs } fails { Halt } {
+    if c.in_hand(actor)? is .Some(slot) { return .Some(slot) }
+    let prefix = actor_key(actor, "mail")
+    let found: Option<Slot> = .None
+    let _ = c.night.life.db.db.scan_prefix_each_while(prefix, { k, _ =>
+        let r = std.bytes.Reader.new(k[prefix.len()..])
+        found = take_slot(mut r)
+        false
+    }) catch { e => fail Halt.Store(e) }
+    found
+}
+
+priv fn Crypt.staked_slot(c: Crypt, actor: str, number: u64) -> Slot needs { std.sys.Fs } fails { Halt } {
+    let prefix = actor_key(actor, "staked")
+    for e in scan_journal(c.night.life.db, prefix)? {
+        let r = std.bytes.Reader.new(e.key[prefix.len()..])
+        if take_slot(mut r) is .Some(slot) && slot.seq == number { return slot }
+    }
+    fail Halt.Unknown("$actor #$number")
+}
+
+priv fn Crypt.post(mut c: Crypt, to: str, id: str, due: u64, move body: Vec<u8>) -> bool needs { std.sys.Fs } fails { Halt } {
+    let seen = std.bytes.Bytes.new()
+    seen.push_bytes(actor_key(to, "seen"))
+    push_part(mut seen, id)
+    if c.read(seen)?.is_some() { return false }
+    let batch = kv.WriteBatch.new()
+    batch.put(seen, [])
+    let seqs: Map<str, u64> = Map.new()
+    c.put_letter(mut batch, mut seqs, Letter { to: to.clone(), due, body })?
+    c.commit(batch)?
+    true
+}
+
+/// Adds a letter to `batch`. `seqs` holds the numbers this batch has already given out.
+priv fn Crypt.put_letter(mut c: Crypt, mut batch: kv.WriteBatch, mut seqs: Map<str, u64>, letter: Letter) needs { std.sys.Fs } fails { Halt } {
+    let seq: u64 = match seqs.lookup(letter.to) {
+        .Some(n) => n
+        .None => match c.read(actor_key(letter.to, "next"))? {
+            .Some(raw) => place_from(raw) ?? { fail Halt.Corrupt(letter.to.clone()) }
+            .None => 0
+        }
+    }
+    batch.put(mail_key(letter.to, "mail", Slot { due: letter.due, seq }), letter.body)
+    batch.put(actor_key(letter.to, "next"), place_bytes(seq + 1))
+    seqs.insert(letter.to.clone(), seq + 1)
+}
+
+priv fn Crypt.read(mut c: Crypt, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Halt } {
+    read_journal(mut c.night.life.db, key)?
+}
+
+priv fn Crypt.commit(mut c: Crypt, batch: kv.WriteBatch) needs { std.sys.Fs } fails { Halt } {
+    write_journal(mut c.night.life.db, batch)?
+}
+
+/// 0 means at once, so a time before 1970 counts as just after it.
+priv fn due_at(t: std.time.Timestamp) -> u64 { if t.ns < 1 { 1 } else { t.ns.to_u64() } }
+
+priv fn actor_key(actor: str, field: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(ACTOR)
+    push_part(mut out, actor)
+    push_part(mut out, field)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn mail_key(actor: str, field: str, slot: Slot) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(actor_key(actor, field))
+    out.push_bytes(slot_bytes(slot))
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// The steps of one letter. A number is never given out twice, so neither are its idempotency keys.
+priv fn night_root(actor: str, seq: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_byte(NIGHT)
+    push_part(mut out, actor)
+    out.push_u64_be(seq)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn slot_bytes(slot: Slot) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_be(slot.due)
+    out.push_u64_be(slot.seq)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn take_slot(mut r: std.bytes.Reader) -> Option<Slot> {
+    let due = r.u64_be()?
+    let seq = r.u64_be()?
+    .Some(Slot { due, seq })
+}
