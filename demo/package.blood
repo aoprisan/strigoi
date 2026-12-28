@@ -3,5 +3,5 @@ Package {
     version: "0.1.0"
     entry: "demo.main"
     caps: [.Fs, .Env, .Stdio, .Clock]
-    deps: [Dep { name: "strigoi", caps: [.Fs] }]
+    deps: [Dep { name: "strigoi", caps: [.Fs, .Clock] }]
 }

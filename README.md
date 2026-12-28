@@ -31,7 +31,7 @@ Run it twice: the second run prints the receipt without charging again.
 Add this to `package.blood`, then run `blood pkg lock`:
 
 ```blood
-deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.1.0", path: "lib" }, caps: [.Fs] }]
+deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.1.0", path: "lib" }, caps: [.Fs, .Clock] }]
 grants: [Grant { via: ["strigoi", "kv"], caps: [.Fs] }]
 ```
 

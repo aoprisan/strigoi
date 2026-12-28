@@ -2,7 +2,7 @@
 Package {
     name: "strigoi"
     version: "0.1.0"
-    caps: [.Fs]
-    test_caps: [.Clock]
+    // .Clock is for sleep_until: a downloaded package may only name services it is allowed.
+    caps: [.Fs, .Clock]
     deps: [Dep { name: "kv", source: .Blood, caps: [.Fs] }]
 }
