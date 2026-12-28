@@ -1,0 +1,358 @@
+// Omens with a deadline, children, molting, amen and autumn.
+namespace strigoi
+
+priv fn asks(until: i64, default: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    omen_until(mut l, "go", "Shall we?", std.time.Timestamp { ns: std.time.seconds(until).ns }, default)?
+}
+
+test "an omen with a deadline takes the default, once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert (try asks(100, "no")) == .Err(.Awaiting("go"))
+        assert deeds()?[0].expires == .Some(std.time.Timestamp { ns: std.time.seconds(100).ns })
+        // A later life can't move the deadline, either way.
+        std.sys.Clock.Test.advance(std.time.seconds(50))
+        assert (try asks(10, "no")) == .Err(.Awaiting("go"))
+        std.sys.Clock.Test.advance(std.time.seconds(50))
+        assert asks(500, "no")? == "no"
+        assert asks(500, "other")? == "no"
+        assert (try reply_go("yes")) == .Err(.Finished("go"))
+    }
+}
+
+priv fn reply_go(what: str) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    l.answer("go", what)?
+}
+
+test "a late answer counts until the default is taken" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert (try asks(100, "no")) == .Err(.Awaiting("go"))
+        std.sys.Clock.Test.advance(std.time.seconds(200))
+        reply_go("yes")?
+        assert asks(100, "no")? == "yes"
+    }
+}
+
+test "a plain omen can be given a deadline later" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        {
+            let l = rise("/journal", "run")?
+            defer Life.rest(move l)?
+            assert (try omen<str>(mut l, "go", "Shall we?")) == .Err(.Awaiting("go"))
+        }
+        assert (try asks(100, "no")) == .Err(.Awaiting("go"))
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        assert asks(100, "no")? == "no"
+    }
+}
+
+/// Two parcels, then a letter. `stop` breaks off the step of that full name.
+priv fn ship(stop: str) -> str needs { std.sys.Fs, std.sys.Clock, World } fails { Halt, Outage } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    let a = child(mut l, "first") { l => parcel(mut l, stop == "first/send")? }?
+    let b = child(mut l, "second") { l => parcel(mut l, stop == "second/send")? }?
+    step(mut l, "tell", .Once) { => "$a $b" }?
+}
+
+priv fn parcel(mut l: Life, stop: bool) -> u64 needs { std.sys.Fs, std.sys.Clock, World } fails { Halt, Outage } {
+    let _ = step(mut l, "pack", .Once) { => World.send(); true }?
+    step(mut l, "send", .Once) { =>
+        World.send()
+        if stop { fail Outage.TimedOut }
+        World.sends()
+    }?
+}
+
+priv fn traces_of(l: Life) -> Vec<str> needs { std.sys.Fs } fails { Halt } {
+    let out: Vec<str> = []
+    for t in l.steps()? { out.push(t.name.clone()) }
+    out
+}
+
+priv fn names() -> Vec<str> needs { std.sys.Fs } fails { Halt } {
+    let out: Vec<str> = []
+    for t in traces()? { out.push(t.name.clone()) }
+    out
+}
+
+test "children use the same step names without a clash" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        assert ship("")? == "2 4"
+        assert names()? == ["first", "first/pack", "first/send", "second", "second/pack", "second/send", "tell"]
+        assert ship("")? == "2 4"
+        assert World.sends() == 4
+        assert deeds()?[0].brood && !deeds()?[1].brood
+    }
+}
+
+test "a child in doubt halts by its full name, and can be settled by it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        let lost = try { let _ = ship("second/send")?; false } catch { Outage.TimedOut => true, _ => ? }
+        assert lost
+        let halt = try { let _ = ship("")?; "" } catch { Halt.InDoubt(n) => n, _ => ? }
+        assert halt == "second/send"
+        settle("second/send", 9)?
+        assert ship("")? == "2 9"
+        assert World.sends() == 4
+    }
+}
+
+test "a finished child isn't entered again, whatever its code does now" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        let _ = ship("")?
+        let l = rise("/journal", "run")?
+        defer Life.rest(move l)?
+        assert child(mut l, "first") { _ => if true { fail Halt.Unknown("entered") }; 0u64 }? == 2
+        assert child(mut l, "second") { l => step(mut l, "new code", .Once) { => 1u64 }? }? == 4
+        assert step(mut l, "tell", .Once) { => "" }? == "2 4"
+        assert step(mut l, "more", .Once) { => 5u64 }? == 5
+    }
+}
+
+test "a child that fails leaves its parent's names alone" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        let l = rise("/journal", "run")?
+        defer Life.rest(move l)?
+        let outer = l.key("x")
+        let failed = try { let _ = child(mut l, "c") { l => assert l.key("x") != outer; parcel(mut l, true)? }?; false } catch { Outage.TimedOut => true, _ => ? }
+        assert failed
+        assert l.key("x") == outer
+        assert (try child(mut l, "c") { _ => 1u64 }) == .Err(.Reused("c"))
+        let _ = step(mut l, "after", .Once) { => 1u64 }?
+        assert traces_of(l)? == ["c", "c/pack", "c/send", "after"]
+    }
+}
+
+/// The key as someone outside any child would compute it.
+priv fn full_key(name: str) -> str { std.enc.hex_32(std.crypto.sha256(key_of(run_root("run"), name, "key"))) }
+
+test "unwind undoes a child's steps, also from inside it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        for _ in 0u64..2u64 {
+            let l = rise("/journal", "run")?
+            defer Life.rest(move l)?
+            let _ = child(mut l, "c") { l =>
+                let _ = step(mut l, "a", .Once) { => "c/a" }?
+                let _ = step(mut l, "b", .Once) { => "c/b" }?
+                let first = World.sends() == 0
+                let end = try unwind(mut l) { l, name =>
+                    assert l.key("undo $name") == full_key("undo $name")
+                    if name == "c/a" && first { return false }
+                    undo(mut l, name, .Once) { was: str => if was == name { World.send() } }?
+                    true
+                }
+                if first { assert end == .Err(.Unknown("c/a")) } else { assert end == .Ok(()) }
+                true
+            } catch { Halt.Abandoned(_) => false, _ => ? }
+        }
+        assert World.sends() == 2 && fate()? == .Undone
+        assert names()? == ["c", "c/a", "c/b", "undo c/b", "undo c/a"]
+        assert bury("run")? == []
+    }
+}
+
+/// Version 1 is a, b. Version 2 puts "new" before b and drops nothing. Version 3 also drops b.
+priv fn version(v: u64, stop_after: u64) -> str needs { std.sys.Fs, std.sys.Clock, World } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    let said = step(mut l, "a", .Once) { => World.send(); "a" }?
+    if stop_after == 1 { return said }
+    if v >= 2 && l.molt("new before b")? { said.push(step(mut l, "new", .Once) { => World.send(); "n" }?) }
+    if stop_after == 2 { return said }
+    if !(v >= 3 && l.molt("no b")?) { said.push(step(mut l, "b", .Once) { => World.send(); "b" }?) }
+    if stop_after == 3 { return said }
+    said.push(step(mut l, "c", .Once) { => World.send(); "c" }?)
+    said
+}
+
+test "a molted run keeps the way it began" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        // b was recorded before the change.
+        assert version(1, 3)? == "ab"
+        assert version(2, 0)? == "abc"
+        assert version(3, 0)? == "abc"
+        assert bury_all()?
+        // Interrupted before the change, so the new way is still open.
+        assert version(1, 1)? == "a"
+        assert version(2, 2)? == "an"
+        assert version(2, 0)? == "anbc"
+        assert version(3, 0)? == "anbc"
+        assert bury_all()?
+        assert version(3, 0)? == "anc"
+        assert version(3, 0)? == "anc"
+        assert bury_all()?
+        // The first change was taken before the second came.
+        assert version(2, 2)? == "an"
+        assert version(3, 0)? == "anc"
+    }
+}
+
+priv fn bury_all() -> bool needs { std.sys.Fs } fails { Halt } { bury("run")?.is_empty() }
+
+/// Three rounds of work. The new version adds a check to each.
+priv fn rounds(new: bool, n: u64) -> str needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    let said = ""
+    for i in 0u64..n {
+        if new && l.molt("check")? { said.push(step(mut l, "check $i", .Once) { => "k" }?) }
+        said.push(step(mut l, "do $i", .Once) { => "d" }?)
+    }
+    said
+}
+
+test "in a loop, each round molts for itself" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert rounds(false, 2)? == "dd"
+        assert rounds(true, 3)? == "ddkd"
+        assert rounds(true, 4)? == "ddkdkd"
+        assert rounds(true, 4)? == "ddkdkd"
+    }
+}
+
+test "a run given up before a change still gets back to the unwinding" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        let _ = version(1, 1)?
+        let l = rise("/journal", "run")?
+        defer Life.rest(move l)?
+        assert (try unwind(mut l) { _l, _n => false }) == .Err(.Unknown("a"))
+        let _ = step(mut l, "a", .Once) { => "" }?
+        assert !l.molt("late")?
+    }
+}
+
+priv fn end_run(run: str) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let l = rise("/journal", run)?
+    defer Life.rest(move l)?
+    let _ = step(mut l, "a", .Once) { => "a" }?
+    l.amen()?
+}
+
+priv fn autumn(secs: i64) -> Vec<str> needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let c = Crypt.open("/journal")?
+    defer Crypt.seal(move c)?
+    c.autumn(std.time.seconds(secs))?
+}
+
+test "autumn buries what ended long enough ago, and nothing else" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        end_run("old")?
+        // All steps done, but it never said that it was finished.
+        walk(["a"])?
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        end_run("young")?
+        // Saying it again doesn't make it younger.
+        end_run("old")?
+        std.sys.Clock.Test.advance(std.time.seconds(50))
+        assert autumn(100)? == ["old"]
+        assert autumn(100)? == []
+        // Given up, it counts from when all was undone.
+        assert (try give_up(false)) == .Err(.Unknown("a"))
+        assert autumn(0)? == ["young"]
+        std.sys.Clock.Test.advance(std.time.seconds(50))
+        assert autumn(0)? == []
+        give_up(true)?
+        std.sys.Clock.Test.advance(std.time.seconds(50))
+        assert autumn(60)? == []
+        assert autumn(40)? == ["run"]
+    }
+}
+
+test "autumn leaves a finished run alone while it is being undone" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        end_run("run")?
+        assert (try give_up(false)) == .Err(.Unknown("a"))
+        std.sys.Clock.Test.advance(std.time.seconds(50))
+        assert autumn(0)? == []
+    }
+}
+
+test "after amen a run starts nothing new" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        leave_in_doubt()?
+        {
+            let l = rise("/journal", "run")?
+            defer Life.rest(move l)?
+            assert (try l.amen()) == .Err(.InDoubt("send"))
+        }
+        clear("send")?
+        end_run("run")?
+        {
+            let l = rise("/journal", "run")?
+            defer Life.rest(move l)?
+            assert l.fate()? == .Finished
+            assert step(mut l, "a", .Once) { => "again" }? == "a"
+            assert (try step(mut l, "b", .Once) { => 2u64 }) == .Err(.Finished("b"))
+        }
+        // Clearing a step opens it again.
+        clear("a")?
+        assert fate()? == .Open
+        end_run("run")?
+        // A finished run can still be given up.
+        give_up(true)?
+        assert fate()? == .Undone && World.sends() == 2
+    }
+}
+
+/// However the power fails, a life of the new version never diverges and repeats nothing it returned.
+priv layer Target.Molt(old_steps: u64): std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, World } {
+    fn setup() fails { std.sys.IoError } {
+        World.reset()
+        try { pad(180)?; let _ = version(1, old_steps)? } catch { _ => fail std.sys.io(.Invalid, "/journal") }
+    }
+    fn run() fails { std.sys.IoError } {
+        let _ = version(2, 0) catch { _ => fail std.sys.io(.Invalid, "/journal") }
+        World.note_returned()
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let want = if old_steps == 1 { "anbc" } else { "abc" }
+        match (try version(2, 0)) {
+            .Ok(said) => said == want && World.sends() == want.len()
+            .Err(.InDoubt(_)) => World.returned() == 0
+            .Err(_) => false
+        }
+    }
+}
+
+test "molting survives a power cut at any write" {
+    for old in [1u64, 3] {
+        provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Molt(old) } {
+            let sweep = std.sim.sim_fs_cut_sweep()?
+            assert sweep.baseline() && sweep.edges() > 0
+            assert sweep.first_bad() == (0, false)
+            assert sweep.passed()
+        }
+    }
+}
+
+priv fn shipped() -> str needs { std.sys.Fs, std.sys.Clock, World } fails { Halt } { ship("") catch { Outage.TimedOut => "lost", _ => ? } }
+
+/// Children: what returned isn't repeated, and at most one step is in doubt.
+priv layer Target.Child: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, World } {
+    fn setup() fails { std.sys.IoError } { World.reset() }
+    fn run() fails { std.sys.IoError } {
+        let _ = ship("") catch { _ => fail std.sys.io(.Invalid, "/journal") }
+        World.note_returned()
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        match (try shipped()) {
+            .Ok(_) => World.sends() == 4
+            .Err(.InDoubt(_)) => World.returned() == 0 && World.sends() <= 4
+            .Err(_) => false
+        }
+    }
+}
+
+test "children survive a power cut at any write" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Child } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 0
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}

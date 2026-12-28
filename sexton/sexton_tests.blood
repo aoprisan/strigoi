@@ -2,7 +2,16 @@ namespace sexton
 
 /// Runs one command line and returns what it printed, or `error: ` and why it failed.
 priv fn tells(args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails { cli.Usage, std.Malformed } {
-    provide { std.sys.Stdio.Capture } {
+    tells_with("", args)?
+}
+
+/// The key as STRIGOI_KEY would hold it.
+priv layer Ring.Of(hex: str): Ring {
+    fn key() -> Option<strigoi.Key> fails { Fault } { strigoi.Key.from_hex(hex) }
+}
+
+priv fn tells_with(hex: str, args: Vec<str>) -> str needs { std.sys.Fs, std.sys.Clock } fails { cli.Usage, std.Malformed } {
+    provide { std.sys.Stdio.Capture, std.sys.Random.Fixed, Ring.Of(hex) } {
         try { work(cli.parse<Cli>(args)?)? } catch {
             Fault { msg } => return "error: $msg"
             _ => ?
@@ -95,6 +104,43 @@ test "answer an omen and read the chronicle" {
         assert tells(["clear", "/j", "undo book", "--run", "kiln"])? == "undo book: cleared, it will run again\n"
         assert tells(["runs", "/j"])? == "kiln: 2 steps, abandoned but not all undone\n"
         assert tells(["bury", "/j", "kiln"])?.starts_with("error: 'kiln' was given up")
+    }
+}
+
+priv fn kept_run(run: str, hex: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { strigoi.Halt } {
+    let l = match strigoi.Key.from_hex(hex) { .Some(k) => strigoi.rise_sealed("/j", run, k)?, .None => strigoi.rise("/j", run)? }
+    defer strigoi.Life.rest(move l)?
+    let _ = strigoi.child(mut l, "ship") { l => strigoi.step(mut l, "pack", .Once) { => 1u64 }? }?
+    let until = std.time.Timestamp { ns: std.time.seconds(1_000_000_060).ns }
+    let _ = strigoi.omen_until<bool>(mut l, "ok", "Send?", until, false)?
+    l.amen()?
+}
+
+test "autumn, deadlines and children" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Fixed } {
+        std.sys.Clock.Test.advance(std.time.seconds(1_000_000_000))
+        assert (try kept_run("r1", "")) == .Err(.Awaiting("ok"))
+        assert tells(["steps", "/j", "--run", "r1"])?
+            == "1. ship: done\n2. ship/pack: done\n3. ok: waiting for an answer until 2001-09-09T01:47:40Z: Send?\n"
+        std.sys.Clock.Test.advance(std.time.seconds(60))
+        kept_run("r1", "")?
+        assert tells(["runs", "/j"])? == "r1: 3 steps, finished\n"
+        assert tells(["autumn", "/j", "1"])? == "0 runs buried\n"
+        std.sys.Clock.Test.advance(std.time.seconds(86_401))
+        assert tells(["autumn", "/j", "99999"])? == "error: that is more than 100 years"
+        assert tells(["autumn", "/j", "1"])? == "r1: buried\n1 run buried\n"
+        assert tells(["runs", "/j"])? == ""
+    }
+}
+
+test "tend an encrypted journal" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let hex = std.text.repeat("ab", 32)
+        assert (try kept_run("r1", hex)) == .Err(.Awaiting("ok"))
+        assert tells(["runs", "/j"])?.starts_with("error: the journal is encrypted")
+        assert tells_with(std.text.repeat("cd", 32), ["runs", "/j"])?.starts_with("error: the journal is encrypted")
+        assert tells_with(hex, ["answer", "/j", "ok", "true", "--run", "r1"])? == "ok: answered true\n"
+        assert tells_with(hex, ["runs", "/j"])? == "r1: 3 steps\n"
     }
 }
 

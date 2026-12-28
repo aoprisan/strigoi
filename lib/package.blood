@@ -3,6 +3,6 @@ Package {
     name: "strigoi"
     version: "0.4.0"
     // .Clock is for sleep_until and the times in a chronicle: a downloaded package may only name services it is allowed.
-    caps: [.Fs, .Clock]
+    caps: [.Fs, .Clock, .Random]
     deps: [Dep { name: "kv", source: .Blood, caps: [.Fs] }]
 }

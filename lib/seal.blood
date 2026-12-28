@@ -1,0 +1,108 @@
+// Encryption of everything the journal holds as a value. Keys stay readable, since kv sorts by them.
+//
+// Each opening of a journal draws a random epoch, and derives its own key from the owner's key and
+// that epoch. Within an epoch a counter serves as the nonce, so no key ever sees a nonce twice.
+// A value is stored as epoch, counter, ciphertext and tag. The kv key it stands under is
+// authenticated too, so a value moved to another key doesn't open.
+namespace strigoi
+
+/// The key of an encrypted journal: 32 random bytes. Whoever has it can read everything, and
+/// without it nobody can, you included.
+@derive(Copy)
+pub struct Key { priv raw: [u8; 32] }
+
+/// Reads a key from 64 hex digits, such as `openssl rand -hex 32` prints. `.None` if it isn't one.
+pub fn Key.from_hex(hex: str) -> Option<Key> {
+    let raw = std.enc.hex_decode_vec(hex) catch { std.Malformed { .. } => return .None }
+    if raw.len() != 32 { return .None }
+    .Some(Key { raw: array_32(raw) })
+}
+
+priv struct Seal {
+    priv owner: [u8; 32]
+    priv epoch: Vec<u8>
+    priv key: [u8; 32]
+    priv count: u64
+}
+
+/// Whoever opens a journal reads this first. It is there only if the journal is encrypted, and it
+/// opens only with the right key.
+const SEAL_KEY: [u8; 1] = [83u8]
+/// How kv marks the two kinds of operation in a batch.
+const PUT: u8 = 1
+const DELETE: u8 = 2
+const EPOCH_LEN: u64 = 16
+const SEAL_INFO: str = "strigoi journal v1"
+
+priv fn new_seal(key: Key) -> Seal needs { std.sys.Random } fails { Halt } {
+    let epoch = std.sys.Random.bytes(EPOCH_LEN) catch { _ => fail Halt.Store(.Io) }
+    if epoch.len() != EPOCH_LEN { fail Halt.Store(.Io) }
+    let derived = epoch_key(key.raw, epoch)?
+    Seal { owner: key.raw, epoch, key: derived, count: 0 }
+}
+
+priv fn epoch_key(owner: [u8; 32], epoch: [u8]) -> [u8; 32] fails { Halt } {
+    let prk = std.crypto.hkdf_sha256_extract(epoch, owner)
+    array_32(std.crypto.hkdf_sha256_expand(prk, std.bytes.of_str(SEAL_INFO), 32) catch { _ => fail Halt.Store(.InvalidOption) })
+}
+
+priv fn array_32(raw: [u8]) -> [u8; 32] {
+    let out = [0u8; 32]
+    for i in 0u64..32u64 { out[i] = raw[i] }
+    out
+}
+
+priv fn nonce_of(count: u64) -> [u8; 12] {
+    let out = [0u8; 12]
+    for i in 0u64..8u64 { out[11 - i] = ((count >> (i * 8)) & 0xFF).to_u8() }
+    out
+}
+
+priv fn seal_value(mut s: Seal, at: [u8], plain: [u8]) -> Vec<u8> fails { Halt } {
+    let count = s.count
+    s.count += 1
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(s.epoch)
+    out.push_u64_be(count)
+    let body = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_seal(s.key, nonce_of(count), at, plain, mut body) catch { _ => fail Halt.Store(.InvalidOption) }
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// `.None` if the key is wrong or the value was changed.
+priv fn open_value(s: Seal, at: [u8], sealed: [u8]) -> Option<Vec<u8>> fails { Halt } {
+    let r = std.bytes.Reader.new(sealed)
+    let epoch = r.take(EPOCH_LEN) ?? { return .None }
+    let count = r.u64_be() ?? { return .None }
+    let key = if std.bytes.eq(epoch, s.epoch) { s.key } else { epoch_key(s.owner, epoch)? }
+    let out = std.bytes.Bytes.new()
+    std.crypto.chacha20_poly1305_open(key, nonce_of(count), at, sealed[EPOCH_LEN + 8..], mut out) catch {
+        std.crypto.AeadOpenError.BadTag => return .None
+        std.crypto.AeadOpenError.InputTooLong => return .None
+    }
+    .Some(std.bytes.Bytes.into_vec(move out))
+}
+
+/// The same batch with every value encrypted.
+priv fn seal_batch(mut s: Seal, batch: kv.WriteBatch) -> kv.WriteBatch fails { Halt } {
+    if batch.fault() is .Some(e) { fail Halt.Store(e) }
+    let out = kv.WriteBatch.new()
+    // As kv lays a batch out: kind, key length and value length, then both.
+    let body = batch.view_of()
+    let at: u64 = 0
+    while at < body.len() {
+        if body.len() - at < 9 { fail Halt.Store(.Corrupt) }
+        let kind = body[at]
+        let klen = std.bytes.load_u32_le(body, at + 1).to_u64()
+        let vlen = std.bytes.load_u32_le(body, at + 5).to_u64()
+        at += 9
+        if body.len() - at < klen + vlen { fail Halt.Store(.Corrupt) }
+        let key = body[at..at + klen]
+        if kind == PUT { out.put(key, seal_value(mut s, key, body[at + klen..at + klen + vlen])?) }
+        else if kind == DELETE { out.delete(key) }
+        else { fail Halt.Store(.Corrupt) }
+        at += klen + vlen
+    }
+    out
+}

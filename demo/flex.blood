@@ -27,8 +27,10 @@ pub fn activate(dir: str, pause: str) -> u64 needs { std.sys.Fs, std.sys.Clock, 
         POWER_KW
     }?
 
-    // A person decides. Until they do, this halts, and nothing stays in memory.
-    let approved = strigoi.omen<bool>(mut l, "approval", "Send $POWER_KW kW to the battery?")?
+    // A person decides. Until they do, this halts, and nothing stays in memory. After 15 minutes
+    // without an answer, the answer is no.
+    let until = std.time.Timestamp { ns: std.sys.Clock.wall().ns + std.time.seconds(900).ns }
+    let approved = strigoi.omen_until<bool>(mut l, "approval", "Send $POWER_KW kW to the battery?", until, false)?
     if !approved {
         call_off(mut l, dir, pause)?
         return 0
@@ -58,12 +60,15 @@ pub fn activate(dir: str, pause: str) -> u64 needs { std.sys.Fs, std.sys.Clock, 
     }?
 
     let settle_key = l.key("settle")
-    strigoi.step(mut l, "settle", .Retry) { =>
+    let settled = strigoi.step(mut l, "settle", .Retry) { =>
         say("  run   settle")
         site_ask(dir, settle_key, "settle $measured kW")?
         hang(pause == "settle")
         measured
     }?
+    // From here on it may be buried.
+    l.amen()?
+    settled
 }
 
 /// Undoes what was done so far: only the reservation, since nothing else can precede a refusal.

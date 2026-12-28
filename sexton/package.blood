@@ -2,6 +2,6 @@ Package {
     name: "sexton"
     version: "0.4.0"
     entry: "sexton.main"
-    caps: [.Fs, .Env, .Stdio, .Clock]
-    deps: [Dep { name: "strigoi", caps: [.Fs, .Clock] }]
+    caps: [.Fs, .Env, .Stdio, .Clock, .Random]
+    deps: [Dep { name: "strigoi", caps: [.Fs, .Clock, .Random] }]
 }

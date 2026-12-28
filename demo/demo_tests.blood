@@ -51,6 +51,18 @@ priv fn waits_for_approval() -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.
     try { let _ = activate("/d", "")?; false } catch { strigoi.Halt.Awaiting(n) => n == "approval", _ => ? }
 }
 
+test "no answer in 15 minutes counts as a refusal" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Fs.make_dir_all("/d")?
+        assert waits_for_approval()?
+        std.sys.Clock.Test.advance(std.time.seconds(899))
+        assert waits_for_approval()?
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        assert activate("/d", "")? == 0
+        assert count(site_log("/d")?, "cancel") == 1
+    }
+}
+
 test "a refusal cancels the reservation and sends nothing" {
     provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
         std.sys.Fs.make_dir_all("/d")?
