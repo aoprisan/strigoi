@@ -143,6 +143,7 @@ Tools for the person sorting it out:
 - `sleep_until` follows the wall clock. Setting the clock forward ends the wait early.
 - Keys from `l.key` use Blood's unaudited SHA-256. They are for spotting repeats, not for security.
 - The journal format can change in any version before 1.0.
+- 0.2 opens journals written by 0.1. Don't go back to 0.1 with one that 0.2 has opened: 0.1 doesn't record how much was acknowledged, so a later 0.2 could cut off results after a torn write.
 
 ## Development
 
