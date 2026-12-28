@@ -1,0 +1,25 @@
+name: ci
+
+on: [push, pull_request]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # Installs the compiler that workspace.blood pins.
+      - uses: anomalyco/blood/.github/actions/setup-blood@427981f4d5a53da52eaa1f70b75170bd23c2de46 # v0.0.25
+      - run: sudo apt-get update && sudo apt-get install -y just
+      - run: blood pkg fetch
+      - run: just check
+      - run: just test
+      - run: just lint
+      # These kill real processes with SIGKILL.
+      - run: just demo
+      - run: just hunt
