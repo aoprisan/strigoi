@@ -157,6 +157,7 @@ Tools for the person sorting it out:
 ## Development
 
 ```sh
+blood pkg fetch        # once, after cloning
 just check test lint
 just demo
 just hunt
