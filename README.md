@@ -2,6 +2,8 @@
 
 Durable execution for [Blood](https://blood-lang.org), as a library. Write a job as named steps. If the process crashes, start it again: finished steps return their recorded results instead of running, and the job carries on from there. There is no server, only a journal directory.
 
+In Romanian folklore, a *strigoi* is someone who won't stay dead. It has [runs](#example) that rise again, [actors](#undead-actors) that were never alive to begin with, and a [sexton](#the-sexton) to tend the graves.
+
 > **Not for live plants.** Blood is pre-alpha, and so is this. Don't let it control real equipment, move money or do anything else you can't afford to get wrong. It is tested on a simulated disk and by killing a real process, not on hardware that lost power.
 
 ## Example
@@ -31,11 +33,63 @@ Run it twice: the second run prints the receipt without charging again.
 Add this to `package.blood`, then run `blood pkg lock`:
 
 ```blood
-deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.1.0", path: "lib" }, caps: [.Fs, .Clock] }]
+deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.2.0", path: "lib" }, caps: [.Fs, .Clock] }]
 grants: [Grant { via: ["strigoi", "kv"], caps: [.Fs] }]
 ```
 
 strigoi needs Blood 0.0.25.
+
+## Undead actors
+
+An actor is a name with a state and a mailbox, kept in a journal called a crypt. It has no thread. It lies still until you `wake` it, which hands it one letter and stores the state it returns.
+
+```blood
+namespace app
+
+/// Counts knocks, and has the bell ring for each one.
+priv fn haunt_house(mut c: strigoi.Crypt) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { strigoi.Halt } {
+    let _ = c.send("door", "knock 1", 1u64)?
+    while (c.wake("door", 0u64) { n, knocks, m: u64 => n.tell("bell", "ding"); knocks + m }?) {}
+    while (c.wake("bell", 0u64) { n, rung, sound: str =>
+        let _ = strigoi.step(mut n.life, "ring", .Once) { => std.sys.Stdio.eprintln(sound); true }?
+        rung + 1
+    }?) {}
+}
+```
+
+- **Each letter changes the state once.** The new state, the letters sent with `n.tell` and the end of this letter reach the disk in one write. After a crash, either all of it happened or none.
+- **The handler itself may run again** after a crash. Do outside work as steps of `n.life`, with the same promises as in a run.
+- **Sending twice is safe.** `c.send(actor, id, message)` ignores an id that this actor has already had, so a sender that isn't sure can repeat itself. `n.tell` needs no id.
+- **Letters come in order**, earliest due first, then as sent. `c.send_at` and `n.tell_at` hold one back until a given time. `c.stirs_at(actor)` says when to wake it next.
+- **A letter is never skipped.** If the handler fails or a step is in doubt, the letter stays and blocks its actor. Fix the cause, use `c.visit(actor)` to `settle` or `clear` its steps, or `c.stake(actor)` to set the letter aside. A staked letter can be put back with `unstake` or destroyed with `burn`.
+
+One process owns a crypt and wakes one actor at a time. `c.look(actor)` reads a state and `c.tombs()` lists every actor.
+
+## Haunting
+
+`haunt` is a step that won't let go. It tries until the work succeeds or the tries run out, and waits longer after each failure:
+
+```blood
+let page = strigoi.haunt(mut l, "fetch", strigoi.Haunting { tries: 5 }) { => try fetch() }?
+```
+
+Tries are counted on disk before they run, so a process that crashes on every try runs out too. When the last one fails you get its error, and later lives halt as `Spent` without trying. Like `.Retry`, use it only for work that is safe to repeat.
+
+## The sexton
+
+A command for whoever has to sort things out. Stop the program first, since only one process can open a journal.
+
+```console
+$ blood build sexton.main -o tend
+$ ./tend runs journal
+order-1042: 1 step, 1 unfinished
+$ ./tend steps journal --run order-1042
+1. charge: started, no result
+$ ./tend settle journal charge '"ch_81"' --run order-1042
+charge: settled as "ch_81"
+```
+
+`--actor NAME` in place of `--run` works on the letter that actor is stuck on. `clear`, `bury`, `tombs`, `stake`, `unstake` and `burn` do what the library calls of the same name do. The sexton can't check that a result has the type the step returns. If it hasn't, the next life halts with `Corrupt`, and you can settle it again.
 
 ## What it guarantees
 
@@ -60,6 +114,7 @@ The tests cut the power before and after every disk write, in 16 variants each, 
 | `Diverged(step)` | The steps came back in a different order | Restore the old order, or use a new run id |
 | `Corrupt(step)` | A recorded value can't be read, usually because the step's type changed | Restore the type, or `clear` the step |
 | `Unknown(step)`, `Finished(step)` | `settle` or `clear` named a step that isn't there, or `settle` named one with its own result | Check the name with `steps` |
+| `Spent(step)` | `haunt` has used up its tries | Fix the cause, then `clear` or `settle` the step, or allow more tries |
 | `Store(error)` | The journal failed; `.Locked` means another process has it open | Fix the cause and start again |
 
 Tools for the person sorting it out:
@@ -80,9 +135,11 @@ Tools for the person sorting it out:
 ## Limits
 
 - **No secrets.** Step results are stored as plain JSON in the journal, unencrypted.
-- One process per journal directory, and one step at a time. No distributed workers and no web UI.
+- One process per journal directory, and one step or letter at a time. No distributed workers and no web UI.
 - Results must survive a trip through JSON. A NaN or infinite float doesn't: the step finishes, but the next life halts with `Corrupt`.
-- Nothing is deleted. A journal grows with every run it holds.
+- A journal grows until you `bury` finished runs with `Crypt.bury` or the sexton. A buried run's id starts over: its steps run again. The ids of letters are kept for good.
+- Every write waits for the disk twice.
+- `Life.key` inside a letter depends on the actor's name and the letter's number, so two crypts with the same actor names share keys.
 - `sleep_until` follows the wall clock. Setting the clock forward ends the wait early.
 - Keys from `l.key` use Blood's unaudited SHA-256. They are for spotting repeats, not for security.
 - The journal format can change in any version before 1.0.
@@ -92,6 +149,9 @@ Tools for the person sorting it out:
 ```sh
 just check test lint
 just demo
+just hunt
 ```
 
 `just demo` runs a simulated flex activation (reserve, send setpoint, wait for ack, confirm, settle), kills it twice with SIGKILL and shows what each restart skips and what is in doubt. The code is in [`demo/flex.blood`](demo/flex.blood).
+
+`just hunt` kills a coven of five actors up to 20 times with SIGKILL while they pass coins around, then checks that every coin is still there. The code is in [`coven/coven.blood`](coven/coven.blood).
