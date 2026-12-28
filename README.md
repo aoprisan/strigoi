@@ -45,6 +45,7 @@ These hold as long as the disk keeps what it reported as synced:
 - **A step that returned doesn't run again** in later lives. They get the recorded result.
 - **A `.Once` step runs at most once**, unless you `clear` it. If it started but no result was recorded, the next life halts with `Halt.InDoubt`. It may or may not have taken effect, and strigoi won't guess.
 - **A `.Retry` step runs again** until a result is recorded, so its work can happen several times. Use it only for work that is safe to repeat.
+- **A torn write doesn't end the run.** When the power fails during a write, the disk may keep part of it. The next life cuts off that part, which nobody was told about. Damage to anything acknowledged is refused as `Store(.Corrupt)` instead.
 - **A failure proves nothing.** If a step's work fails, the step stays started: a timeout doesn't show that nothing happened. The next life treats it like a crash.
 - **`sleep_until` waits for the first deadline it recorded.** A restart waits only for the time left.
 

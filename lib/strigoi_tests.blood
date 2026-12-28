@@ -16,7 +16,7 @@ priv service World {
 @derive(Copy)
 priv struct Tally { priv sends: u64 = 0, priv returned: u64 = 0 }
 
-priv layer World.Fake(): World {
+priv layer FakeWorld(): World {
     let state: Shared<Mutex<Tally>> = Shared.new_mutex<Tally>(Tally {})
     fn reset() { Shared.with_mutex<Tally, ()>(state) { mut t: Tally => t = Tally {} } }
     fn send() { Shared.with_mutex<Tally, ()>(state) { mut t: Tally => t.sends += 1 } }
@@ -34,8 +34,16 @@ priv fn live(policy: Policy) -> u64 needs { std.sys.Fs, World } fails { Halt } {
     got
 }
 
+/// Another run, long enough that the next writes straddle two disk sectors. Then the power can keep
+/// the second half of a write and lose the first.
+priv fn pad(bytes: u64) needs { std.sys.Fs } fails { Halt } {
+    let l = rise("/journal", "pad")?
+    defer Life.rest(move l)?
+    let _ = step(mut l, "pad", .Retry) { => std.text.repeat("x", bytes) }?
+}
+
 priv fn cut_run(policy: Policy) needs { std.sys.Fs, World } fails { std.sys.IoError } {
-    let _ = live(policy) catch { _ => fail std.sys.io(.Invalid, "/journal") }
+    let _ = try { pad(300)?; live(policy)? } catch { _ => fail std.sys.io(.Invalid, "/journal") }
 }
 
 /// After the crash, start again twice. The journal must open, and a step that returned to its
@@ -76,7 +84,7 @@ priv layer Target.Retry: std.sim.CutSweepTarget needs { std.sys.Fs, World } {
 }
 
 test "a .Once step is sent at most once, wherever the power fails" {
-    provide { std.sim.SimDisk, std.sys.SimFs, World.Fake, Target.Once } {
+    provide { std.sim.SimDisk, std.sys.SimFs, FakeWorld, Target.Once } {
         let sweep = std.sim.sim_fs_cut_sweep()?
         assert sweep.baseline()
         assert sweep.edges() > 0
@@ -86,7 +94,7 @@ test "a .Once step is sent at most once, wherever the power fails" {
 }
 
 test "a .Retry step finishes, wherever the power fails" {
-    provide { std.sim.SimDisk, std.sys.SimFs, World.Fake, Target.Retry } {
+    provide { std.sim.SimDisk, std.sys.SimFs, FakeWorld, Target.Retry } {
         let sweep = std.sim.sim_fs_cut_sweep()?
         assert sweep.baseline()
         assert sweep.edges() > 0
@@ -96,7 +104,7 @@ test "a .Retry step finishes, wherever the power fails" {
 }
 
 test "a finished step returns its recorded result" {
-    provide { std.sys.MemFs, World.Fake } {
+    provide { std.sys.MemFs, FakeWorld } {
         assert live(.Once)? == 7
         assert live(.Once)? == 7
         assert World.sends() == 1
@@ -110,7 +118,7 @@ priv fn time_out(policy: Policy) -> u64 needs { std.sys.Fs, World } fails { Halt
 }
 
 test "a failed .Once step is in doubt afterwards" {
-    provide { std.sys.MemFs, World.Fake } {
+    provide { std.sys.MemFs, FakeWorld } {
         let first = try { time_out(.Once)?; false } catch { Outage.TimedOut => true, _ => ? }
         assert first
         assert (try live(.Once)) == .Err(.InDoubt("send"))
@@ -119,7 +127,7 @@ test "a failed .Once step is in doubt afterwards" {
 }
 
 test "a failed .Retry step runs again" {
-    provide { std.sys.MemFs, World.Fake } {
+    provide { std.sys.MemFs, FakeWorld } {
         let first = try { time_out(.Retry)?; false } catch { Outage.TimedOut => true, _ => ? }
         assert first
         assert live(.Retry)? == 7
@@ -220,7 +228,7 @@ priv fn leave_in_doubt() needs { std.sys.Fs, World } fails { Halt } {
 }
 
 test "settle gives an in-doubt step its result without running it" {
-    provide { std.sys.MemFs, World.Fake } {
+    provide { std.sys.MemFs, FakeWorld } {
         leave_in_doubt()?
         settle("send", 7)?
         assert live(.Once)? == 7
@@ -230,14 +238,14 @@ test "settle gives an in-doubt step its result without running it" {
 }
 
 test "settle can be corrected, but never replaces a step's own result" {
-    provide { std.sys.MemFs, World.Fake } {
+    provide { std.sys.MemFs, FakeWorld } {
         leave_in_doubt()?
         settle("send", 1)?
         settle("send", 7)?
         assert live(.Once)? == 7
         assert (try settle("sned", 1)) == .Err(.Unknown("sned"))
     }
-    provide { std.sys.MemFs, World.Fake } {
+    provide { std.sys.MemFs, FakeWorld } {
         assert live(.Once)? == 7
         assert (try settle("send", 1)) == .Err(.Finished("send"))
         assert live(.Once)? == 7
@@ -245,7 +253,7 @@ test "settle can be corrected, but never replaces a step's own result" {
 }
 
 test "clear lets an in-doubt step run again" {
-    provide { std.sys.MemFs, World.Fake } {
+    provide { std.sys.MemFs, FakeWorld } {
         leave_in_doubt()?
         assert (try clear("sned")) == .Err(.Unknown("sned"))
         clear("send")?
@@ -265,7 +273,7 @@ test "a cleared step takes its old place back" {
 }
 
 test "steps are listed in the order they ran, for this run only" {
-    provide { std.sys.MemFs, World.Fake } {
+    provide { std.sys.MemFs, FakeWorld } {
         assert record("other", "x", 1)? == 1
         walk(["zeta", "alpha"])?
         let l = rise("/journal", "run")?
@@ -326,7 +334,7 @@ test "an idempotency key is the same in every life and differs by run and step" 
 priv layer Target.Settle: std.sim.CutSweepTarget needs { std.sys.Fs, World } {
     fn setup() fails { std.sys.IoError } {
         World.reset()
-        leave_in_doubt() catch { _ => fail std.sys.io(.Invalid, "/journal") }
+        try { pad(200)?; leave_in_doubt()? } catch { _ => fail std.sys.io(.Invalid, "/journal") }
     }
     fn run() fails { std.sys.IoError } {
         settle("send", 7) catch { _ => fail std.sys.io(.Invalid, "/journal") }
@@ -354,7 +362,7 @@ priv fn clear_held() -> bool needs { std.sys.Fs, World } fails { Halt } {
 priv layer Target.Clear: std.sim.CutSweepTarget needs { std.sys.Fs, World } {
     fn setup() fails { std.sys.IoError } {
         World.reset()
-        try { leave_in_doubt()?; settle("send", 7)? } catch { _ => fail std.sys.io(.Invalid, "/journal") }
+        try { pad(150)?; leave_in_doubt()?; settle("send", 7)? } catch { _ => fail std.sys.io(.Invalid, "/journal") }
     }
     fn run() fails { std.sys.IoError } {
         clear("send") catch { _ => fail std.sys.io(.Invalid, "/journal") }
@@ -366,7 +374,7 @@ priv layer Target.Clear: std.sim.CutSweepTarget needs { std.sys.Fs, World } {
 }
 
 test "settle survives a power cut at any write" {
-    provide { std.sim.SimDisk, std.sys.SimFs, World.Fake, Target.Settle } {
+    provide { std.sim.SimDisk, std.sys.SimFs, FakeWorld, Target.Settle } {
         let sweep = std.sim.sim_fs_cut_sweep()?
         assert sweep.baseline() && sweep.edges() > 0
         assert sweep.first_bad() == (0, false)
@@ -375,7 +383,7 @@ test "settle survives a power cut at any write" {
 }
 
 test "clear survives a power cut at any write" {
-    provide { std.sim.SimDisk, std.sys.SimFs, World.Fake, Target.Clear } {
+    provide { std.sim.SimDisk, std.sys.SimFs, FakeWorld, Target.Clear } {
         let sweep = std.sim.sim_fs_cut_sweep()?
         assert sweep.baseline() && sweep.edges() > 0
         assert sweep.first_bad() == (0, false)
@@ -472,7 +480,7 @@ priv layer Target.Nap: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock,
 }
 
 test "a wait survives a power cut at any write" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, World.Fake, Target.Nap } {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Nap } {
         let sweep = std.sim.sim_fs_cut_sweep()?
         assert sweep.baseline() && sweep.edges() > 0
         assert sweep.first_bad() == (0, false)

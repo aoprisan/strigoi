@@ -50,7 +50,7 @@ pub struct Trace {
 
 /// One process's hold on a run: opened by [[strigoi.rise]], closed by [[strigoi.Life.rest]].
 pub linear struct Life {
-    priv db: kv.KvDb
+    priv db: Journal
     priv run: str
     priv seen: Set<str>
     /// Names by place, as recorded when this life began.
@@ -62,8 +62,8 @@ pub linear struct Life {
 /// Opens the journal in `dir` for `run`. The directory is locked until the life rests, so a
 /// second process fails with `Halt.Store(.Locked)`.
 pub fn rise(dir: str, run: str) -> Life needs { std.sys.Fs } fails { Halt } {
-    let db = kv.KvDb.open_with(dir, kv.Config { durability: .Stable }) catch { e => fail Halt.Store(e) }
-    errdefer kv.KvDb.close_quiet(move db)
+    let db = open_journal(dir)?
+    errdefer { let _ = try close_journal(move db) }
     let past: Map<u64, str> = Map.new()
     for t in read_traces(db, run)? { past.insert(t.at, t.name.clone()) }
     Life { db, run: run.clone(), seen: Set.new(), past, at: 0 }
@@ -72,7 +72,7 @@ pub fn rise(dir: str, run: str) -> Life needs { std.sys.Fs } fails { Halt } {
 /// Closes the journal. A life must rest on every path; `defer Life.rest(move l)?` covers them all.
 pub fn Life.rest(move l: Life) needs { std.sys.Fs } fails { Halt } {
     let Life { db, .. } = move l
-    kv.KvDb.close(move db) catch { e => fail Halt.Store(e) }
+    close_journal(move db)?
 }
 
 /// Runs `op` and records its result, or returns the recorded result if an earlier life finished it.
@@ -117,7 +117,7 @@ pub fn sleep_until(mut l: Life, name: str, deadline: std.time.Timestamp) needs {
             let batch = kv.WriteBatch.new()
             batch.put(key_of(l.run, name, "started"), place_bytes(at))
             batch.put(key_of(l.run, name, "until"), std.bytes.of_str(std.json.encode(deadline.ns)))
-            l.db.write_batch(batch) catch { e => fail Halt.Store(e) }
+            write_journal(mut l.db, batch)?
             deadline.ns
         }
     }
@@ -143,7 +143,7 @@ pub fn Life.settle<T: std.Json>(mut l: Life, name: str, value: T) needs { std.sy
     let batch = kv.WriteBatch.new()
     batch.put(key_of(l.run, name, "done"), std.bytes.of_str(std.json.encode(value)))
     batch.put(key_of(l.run, name, "settled"), [])
-    l.db.write_batch(batch) catch { e => fail Halt.Store(e) }
+    write_journal(mut l.db, batch)?
 }
 
 /// Forgets a step, so that a later life runs it again whatever its policy. Clear a `.Once` step only
@@ -157,7 +157,7 @@ pub fn Life.clear(mut l: Life, name: str) needs { std.sys.Fs } fails { Halt } {
     batch.delete(key_of(l.run, name, "done"))
     batch.delete(key_of(l.run, name, "settled"))
     batch.delete(key_of(l.run, name, "until"))
-    l.db.write_batch(batch) catch { e => fail Halt.Store(e) }
+    write_journal(mut l.db, batch)?
 }
 
 /// An idempotency key to send with a step's request, so the other side can drop a repeat. It is 64
@@ -211,10 +211,10 @@ priv fn place_from(raw: [u8]) -> Option<u64> {
     r.u64_be()
 }
 
-priv fn read_traces(db: kv.KvDb, run: str) -> Vec<Trace> needs { std.sys.Fs } fails { Halt } {
+priv fn read_traces(db: Journal, run: str) -> Vec<Trace> needs { std.sys.Fs } fails { Halt } {
     let prefix = std.bytes.Bytes.new()
     push_part(mut prefix, run)
-    let entries = db.scan_prefix(prefix) catch { e => fail Halt.Store(e) }
+    let entries = scan_journal(db, prefix)?
     let out: Vec<Trace> = []
     let done: Set<str> = Set.new()
     let settled: Set<str> = Set.new()
@@ -247,13 +247,15 @@ priv fn take_part(mut r: std.bytes.Reader) -> Option<str> {
 
 priv fn Life.lookup(mut l: Life, name: str, field: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Halt } {
     let k = key_of(l.run, name, field)
-    l.db.get(k) catch { e => fail Halt.Store(e) }
+    read_journal(mut l.db, k)?
 }
 
 /// On disk when it returns: `rise` opens the journal with `.Stable` writes.
 priv fn Life.mark(mut l: Life, name: str, field: str, val: [u8]) needs { std.sys.Fs } fails { Halt } {
     let k = key_of(l.run, name, field)
-    l.db.put(k, val) catch { e => fail Halt.Store(e) }
+    let batch = kv.WriteBatch.new()
+    batch.put(k, val)
+    write_journal(mut l.db, batch)?
 }
 
 /// Each part carries its length, so ("a", "bc") and ("ab", "c") can't share a key.

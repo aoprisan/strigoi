@@ -1,0 +1,159 @@
+// kv, plus a way back from a torn write.
+//
+// When the power fails during an append, the disk may keep a later sector and lose an earlier one.
+// kv can't tell that from damage, so it refuses the whole log as `Corrupt`. That fails safe, but
+// the run could never start again.
+//
+// So after every write, and before anyone is told about it, we record how long the log was. If kv
+// then refuses it, we cut it back to that length: whatever lies past it was never acknowledged.
+// Damage below that length is real, and stays `Corrupt`. So does a log shorter than that, which kv
+// alone would take for a torn write and accept.
+namespace strigoi
+
+priv linear struct Journal {
+    priv db: kv.KvDb
+    /// Holds the [[strigoi.Mark]], in one sector. A torn mark does no harm: it is only written while
+    /// the log is whole, and kv opens a whole log without our help.
+    priv tail: std.os.Fd
+}
+
+/// The log's file name, and how much of it was acknowledged.
+@derive(Eq, Show)
+priv struct Mark { priv log: str, priv len: u64 }
+
+const TAIL_FILE: str = "strigoi.tail"
+const SECTOR: u64 = 512
+/// Flush well before kv would do it by itself inside a write, so that no write lands in a log whose
+/// length isn't recorded yet.
+const FLUSH_AT: u64 = 8_388_608
+
+priv fn open_journal(dir: str) -> Journal needs { std.sys.Fs } fails { Halt } {
+    let db = open_kv(dir) catch {
+        kv.Error.Corrupt => {
+            cut_torn_tail(dir)?
+            open_kv(dir) catch { e => fail Halt.Store(e) }
+        }
+        e => fail Halt.Store(e)
+    }
+    errdefer kv.KvDb.close_quiet(move db)
+    let tail = open_tail(dir) catch { std.sys.IoError { .. } => fail Halt.Store(.Io) }
+    errdefer std.sys.Fs.close_quiet(move tail)
+    let log = log_now(db)?
+    let mark = read_mark(tail) catch { std.sys.IoError { .. } => fail Halt.Store(.Io) }
+    if mark is .Some(m) && m.log == log.log && m.len > log.len { fail Halt.Store(.Corrupt) }
+    // kv may have recovered a write that was synced but not marked. From here on it counts.
+    write_mark(tail, log)?
+    Journal { db, tail }
+}
+
+priv fn close_journal(move j: Journal) needs { std.sys.Fs } fails { Halt } {
+    let Journal { db, tail } = move j
+    std.sys.Fs.close_quiet(move tail)
+    kv.KvDb.close(move db) catch { e => fail Halt.Store(e) }
+}
+
+/// Writes `batch` as a whole. It is on disk when this returns.
+priv fn write_journal(mut j: Journal, batch: kv.WriteBatch) needs { std.sys.Fs } fails { Halt } {
+    if j.db.stats().mem_bytes >= FLUSH_AT {
+        j.db.flush() catch { e => fail Halt.Store(e) }
+        write_mark(j.tail, log_now(j.db)?)?
+    }
+    j.db.write_batch(batch) catch { e => fail Halt.Store(e) }
+    write_mark(j.tail, log_now(j.db)?)?
+}
+
+priv fn read_journal(mut j: Journal, key: [u8]) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Halt } {
+    j.db.get(key) catch { e => fail Halt.Store(e) }
+}
+
+priv fn scan_journal(j: Journal, prefix: [u8]) -> Vec<kv.Entry> needs { std.sys.Fs } fails { Halt } {
+    j.db.scan_prefix(prefix) catch { e => fail Halt.Store(e) }
+}
+
+/// `.Stable` puts a write on disk before it returns, which every promise here rests on.
+priv fn open_kv(dir: str) -> kv.KvDb needs { std.sys.Fs } fails { kv.Error } {
+    kv.KvDb.open_with(dir, kv.Config { durability: .Stable })?
+}
+
+priv fn open_tail(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(std.path.join(dir, TAIL_FILE), .ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move fd)
+    if std.sys.Fs.size(fd)? < SECTOR {
+        write_whole(fd, 0, Vec.filled<u8>(SECTOR, 0))?
+        std.sys.Fs.sync(fd, .Stable)?
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    }
+    fd
+}
+
+priv fn log_now(db: kv.KvDb) -> Mark needs { std.sys.Fs } fails { Halt } {
+    let path = db.active_wal_path()
+    let log = std.path.file_name(path) catch { NotFound { .. } => fail Halt.Store(.Io) }
+    let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail Halt.Store(.Io) }
+    Mark { log, len: stat.len }
+}
+
+priv fn write_mark(tail: std.os.Fd, mark: Mark) needs { std.sys.Fs } fails { Halt } {
+    try {
+        write_whole(tail, 0, encode_mark(mark))?
+        std.sys.Fs.sync(tail, .Stable)?
+    } catch { std.sys.IoError { .. } => fail Halt.Store(.Io) }
+}
+
+/// Checksum, length, name, and zeros up to one sector.
+priv fn encode_mark(mark: Mark) -> Vec<u8> {
+    let body = std.bytes.Bytes.new()
+    body.push_u64_be(mark.len)
+    push_part(mut body, mark.log)
+    while body.len() < SECTOR - 8 { body.push_byte(0) }
+    let out = std.bytes.Bytes.new()
+    out.push_u64_be(std.hash.xxh64(body, 0))
+    out.push_bytes(body)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn read_mark(tail: std.os.Fd) -> Option<Mark> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let raw = std.bytes.Bytes.new()
+    let _ = std.sys.Fs.read_at(tail, 0, SECTOR, mut raw)?
+    let bytes = raw.view_of()
+    if bytes.len() != SECTOR || std.hash.xxh64(bytes[8..], 0) != std.bytes.load_u64_be(bytes, 0) { return .None }
+    let r = std.bytes.Reader.new(bytes[8..])
+    let len = r.u64_be() ?? { return .None }
+    let log = take_part(mut r) ?? { return .None }
+    .Some(Mark { log, len })
+}
+
+/// Removes what was never acknowledged from the end of the log. kv's own lock is held meanwhile, so
+/// no other process can be writing.
+priv fn cut_torn_tail(dir: str) needs { std.sys.Fs } fails { Halt } {
+    let cut = try {
+        let lock = std.sys.Fs.open(std.path.join(dir, "LOCK"), .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move lock)
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+        let tail = std.sys.Fs.open(std.path.join(dir, TAIL_FILE), .Read)?
+        defer std.sys.Fs.close_quiet(move tail)
+        match read_mark(tail)? {
+            .Some(mark) => {
+                let log = std.sys.Fs.open(std.path.join(dir, mark.log), .ReadWrite)?
+                defer std.sys.Fs.close_quiet(move log)
+                let torn = std.sys.Fs.size(log)? > mark.len
+                if torn {
+                    std.sys.Fs.truncate(log, mark.len)?
+                    std.sys.Fs.sync(log, .Stable)?
+                }
+                torn
+            }
+            .None => false
+        }
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => fail Halt.Store(.Locked)
+        std.sys.IoError { kind: .NotFound, .. } => false
+        std.sys.IoError { .. } => fail Halt.Store(.Io)
+    }
+    if !cut { fail Halt.Store(.Corrupt) }
+}
+
+priv fn write_whole(fd: std.os.Fd, at: u64, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let sent: u64 = 0
+    while sent < bytes.len() { sent += std.sys.Fs.write_at(fd, at + sent, bytes[sent..])? }
+}
