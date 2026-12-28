@@ -1,0 +1,361 @@
+namespace strigoi
+
+/// Adds each letter to its state, tells the world, and tells "ledger" ten times the amount.
+priv fn wake_teller(mut c: Crypt, policy: Policy) -> bool needs { std.sys.Fs, std.sys.Clock, World } fails { Halt } {
+    c.wake("teller", 0u64) { n, s, m: u64 =>
+        let _ = step(mut n.life, "send", policy) { => World.send(); true }?
+        n.tell("ledger", m * 10)
+        s + m
+    }?
+}
+
+priv fn wake_sum(mut c: Crypt, actor: str) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    c.wake(actor, 0u64) { _, s, m: u64 => s + m }?
+}
+
+/// Sends two letters and handles everything. Safe to repeat from the top, like any sender.
+priv fn exchange(policy: Policy) needs { std.sys.Fs, std.sys.Clock, World } fails { Halt } {
+    let c = Crypt.open("/crypt")?
+    defer Crypt.seal(move c)?
+    let _ = c.send("teller", "first", 1u64)?
+    let _ = c.send("teller", "second", 2u64)?
+    while wake_teller(mut c, policy)? {}
+    while wake_sum(mut c, "ledger")? {}
+}
+
+priv fn balances() -> (Option<u64>, Option<u64>) needs { std.sys.Fs } fails { Halt } {
+    let c = Crypt.open("/crypt")?
+    defer Crypt.seal(move c)?
+    (c.look<u64>("teller")?, c.look<u64>("ledger")?)
+}
+
+priv fn tombs() -> Vec<Tomb> needs { std.sys.Fs } fails { Halt } {
+    let c = Crypt.open("/crypt")?
+    defer Crypt.seal(move c)?
+    c.tombs()?
+}
+
+priv fn exchange_holds() -> bool needs { std.sys.Fs, std.sys.Clock, World } fails { Halt } {
+    let before = World.sends()
+    exchange(.Retry)?
+    exchange(.Retry)?
+    if balances()? != (.Some(3), .Some(30)) { return false }
+    for t in tombs()? { if t.waiting != 0 || !t.staked.is_empty() { return false } }
+    World.sends() >= 2 && World.sends() <= 3 && (World.returned() == 0 || World.sends() == before)
+}
+
+priv fn once_holds() -> bool needs { std.sys.Fs, std.sys.Clock, World } {
+    for _ in 0u64..2u64 {
+        match (try exchange(.Once)) {
+            .Ok(_) => {}
+            .Err(.InDoubt(name)) => { if World.returned() > 0 || name != "send" { return false } }
+            .Err(_) => return false
+        }
+    }
+    World.sends() <= 2
+}
+
+priv layer Target.Exchange: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, World } {
+    fn setup() fails { std.sys.IoError } { World.reset() }
+    fn run() fails { std.sys.IoError } {
+        exchange(.Retry) catch { _ => fail std.sys.io(.Invalid, "/crypt") }
+        World.note_returned()
+    }
+    fn verify() -> bool fails { std.sys.IoError } { (try exchange_holds()) == .Ok(true) }
+}
+
+priv layer Target.ExchangeOnce: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, World } {
+    fn setup() fails { std.sys.IoError } { World.reset() }
+    fn run() fails { std.sys.IoError } {
+        exchange(.Once) catch { _ => fail std.sys.io(.Invalid, "/crypt") }
+        World.note_returned()
+    }
+    fn verify() -> bool fails { std.sys.IoError } { once_holds() }
+}
+
+test "each letter counts once in both actors, wherever the power fails" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Exchange } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 20
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}
+
+test "a .Once step inside a letter is sent at most once, wherever the power fails" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.ExchangeOnce } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 20
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}
+
+test "the same letter id reaches an actor once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        assert c.send("a", "x", 5u64)?
+        assert !c.send("a", "x", 5u64)?
+        assert c.send("b", "x", 5u64)?
+        while wake_sum(mut c, "a")? {}
+        assert !c.send("a", "x", 5u64)?
+        assert !wake_sum(mut c, "a")?
+        assert c.look<u64>("a")? == .Some(5)
+    }
+}
+
+/// Handles one letter by adding its text to the state.
+priv fn wake_scribe(mut c: Crypt) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    c.wake("scribe", "") { _, s, m: str => "$s$m" }?
+}
+
+priv fn at(secs: i64) -> std.time.Timestamp { std.time.Timestamp { ns: std.time.seconds(secs).ns } }
+
+test "letters come in order, and dated ones wait for their time" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        let _ = c.send_at("scribe", "late", at(200), "d")?
+        let _ = c.send_at("scribe", "soon", at(100), "c")?
+        let _ = c.send("scribe", "1", "a")?
+        let _ = c.send("scribe", "2", "b")?
+        while wake_scribe(mut c)? {}
+        assert c.look<str>("scribe")? == .Some("ab")
+        assert c.stirs_at("scribe")? == .Some(at(100))
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        while wake_scribe(mut c)? {}
+        assert c.look<str>("scribe")? == .Some("abc")
+        std.sys.Clock.Test.advance(std.time.seconds(500))
+        while wake_scribe(mut c)? {}
+        assert c.look<str>("scribe")? == .Some("abcd")
+        assert c.stirs_at("scribe")?.is_none()
+        assert c.stirs_at("nobody")?.is_none()
+    }
+}
+
+/// Adds the letter's text, but fails on "bad" after a step has run.
+priv fn wake_fussy(mut c: Crypt) -> bool needs { std.sys.Fs, std.sys.Clock, World } fails { Halt, Outage } {
+    c.wake("scribe", "") { n, s, m: str =>
+        let _ = step(mut n.life, "send", .Once) { => World.send(); true }?
+        n.tell("other", 1u64)
+        if m == "bad" { fail Outage.TimedOut }
+        "$s$m"
+    }?
+}
+
+priv fn wake_fails(mut c: Crypt) -> bool needs { std.sys.Fs, std.sys.Clock, World } fails { Halt } {
+    try { let _ = wake_fussy(mut c)?; false } catch { Outage.TimedOut => true, _ => ? }
+}
+
+test "a letter that fails changes nothing and stays next" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        let _ = c.send("scribe", "1", "bad")?
+        let _ = c.send("scribe", "2", "b")?
+        assert wake_fails(mut c)?
+        assert wake_fails(mut c)?
+        assert c.look<str>("scribe")?.is_none()
+        assert c.stirs_at("other")?.is_none()
+        assert World.sends() == 1
+    }
+}
+
+test "a staked letter lets the next one through, and can come back or burn" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        let _ = c.send("scribe", "1", "bad")?
+        let _ = c.send("scribe", "2", "b")?
+        assert (try c.stake("scribe")) == .Err(.Unknown("scribe"))
+        assert wake_fails(mut c)?
+        let number = c.stake("scribe")?
+        assert wake_fussy(mut c)?
+        assert !wake_fussy(mut c)?
+        assert c.tombs()?[1] == Tomb { name: "scribe", state: .Some("\"b\""), waiting: 0, staked: [number] }
+        c.unstake("scribe", number)?
+        assert c.tombs()?[1].waiting == 1
+        // Its recorded step still counts, and any handler can now deal with it.
+        assert c.wake("scribe", "") { n, s, m: str =>
+            let _ = step(mut n.life, "send", .Once) { => World.send(); true }?
+            "$s($m)"
+        }?
+        assert c.look<str>("scribe")? == .Some("b(bad)")
+        assert World.sends() == 2
+        let _ = c.send("scribe", "3", "bad")?
+        assert wake_fails(mut c)?
+        let doomed = c.stake("scribe")?
+        c.burn("scribe", doomed)?
+        assert (try c.unstake("scribe", doomed)) == .Err(.Unknown("scribe #$doomed"))
+        assert c.tombs()?[1].staked.is_empty()
+    }
+}
+
+test "a letter that began is finished before an earlier one starts" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        let _ = c.send_at("scribe", "dated", at(50), "bad")?
+        assert wake_fails(mut c)?
+        let _ = c.send("scribe", "plain", "b")?
+        while wake_scribe(mut c)? {}
+        assert c.look<str>("scribe")? == .Some("badb")
+    }
+}
+
+test "a letter in doubt blocks its actor until someone settles the step" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        let _ = c.send("teller", "1", 4u64)?
+        let lost = try {
+            c.wake("teller", 0u64) { n, s, m: u64 =>
+                let _ = step(mut n.life, "send", .Once) { => World.send(); if true { fail Outage.TimedOut }; true }?
+                s + m
+            }?
+        } catch { Outage.TimedOut => true, _ => ? }
+        assert lost
+        assert (try wake_teller(mut c, .Once)) == .Err(.InDoubt("send"))
+        assert c.visit("teller") { l => l.steps()? }? == [Trace { name: "send", at: 0, state: .Started }]
+        c.visit("teller") { l => l.settle("send", true)? }?
+        assert wake_teller(mut c, .Once)?
+        assert World.sends() == 1
+        assert c.look<u64>("teller")? == .Some(4)
+        let idle = try { c.visit("teller") { l => l.steps()?.len() }?; false } catch { Halt.Unknown(n) => n == "teller", _ => ? }
+        assert idle
+    }
+}
+
+test "a finished letter leaves no steps behind, and each letter has its own keys" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        let _ = c.send("a", "1", 0u64)?
+        let _ = c.send("a", "2", 0u64)?
+        let keys: Vec<str> = []
+        for _ in 0u64..2u64 {
+            let _ = c.wake("a", "") { n, _, _m: u64 =>
+                let _ = step(mut n.life, "send", .Once) { => true }?
+                n.life.key("send")
+            }?
+            keys.push(c.look<str>("a")? ?? "")
+        }
+        assert keys[0].len() == 64 && keys[0] != keys[1]
+        assert (scan_journal(c.night.life.db, [NIGHT])?).is_empty()
+    }
+}
+
+test "state or mail of another type is corrupt, not a default" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        let _ = c.send("a", "1", 1u64)?
+        let _ = c.send("a", "2", "text")?
+        assert wake_sum(mut c, "a")?
+        assert (try c.look<str>("a")) == .Err(.Corrupt("a"))
+        assert (try wake_sum(mut c, "a")) == .Err(.Corrupt("a"))
+        let _ = c.stake("a")?
+        assert !wake_sum(mut c, "a")?
+    }
+}
+
+test "runs and actors share a journal without mixing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert record("A", "x", 1)? == 1
+        assert record("", "x", 2)? == 2
+        assert actor_among_runs()?
+        assert record("A", "x", 9)? == 1
+    }
+}
+
+priv fn actor_among_runs() -> bool needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let c = Crypt.open("/journal")?
+    defer Crypt.seal(move c)?
+    let _ = c.send("A", "1", 5u64)?
+    wake_sum(mut c, "A")?
+        && c.runs()? == ["", "A"]
+        && c.tombs()? == [Tomb { name: "A", state: .Some("5"), waiting: 0, staked: [] }]
+}
+
+test "burying a run forgets it, unless a step is unfinished" {
+    provide { std.sys.MemFs, FakeWorld } {
+        assert record("old", "a", 1)? == 1
+        leave_in_doubt()?
+        assert (try bury("run")) == .Err(.InDoubt("send"))
+        assert (try bury("odl")) == .Err(.Unknown("odl"))
+        assert bury("old")? == ["run"]
+        assert record("old", "a", 2)? == 2
+    }
+}
+
+/// Buries `run` and returns the runs that are left.
+priv fn bury(run: str) -> Vec<str> needs { std.sys.Fs } fails { Halt } {
+    let c = Crypt.open("/journal")?
+    defer Crypt.seal(move c)?
+    c.bury(run)?
+    c.runs()?
+}
+
+/// Fails until `World` has been told `good_after` times.
+priv fn fetch(good_after: u64) -> u64 needs { World } fails { Outage } {
+    World.send()
+    if World.sends() <= good_after { fail .TimedOut }
+    World.sends()
+}
+
+priv fn haunted(tries: u64, good_after: u64) -> Result<u64, Outage> needs { std.sys.Fs, std.sys.Clock, World } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    haunt(mut l, "fetch", Haunting { tries, longest: std.time.seconds(5) }) { => try fetch(good_after) }?
+}
+
+test "haunt tries until it works, waiting longer each time" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        assert haunted(10, 5)? == .Ok(6)
+        // 1 + 2 + 4 + 5 + 5 seconds.
+        assert std.sys.Clock.now() == std.time.seconds(17).ns.to_u64()
+        assert haunted(10, 5)? == .Ok(6)
+        assert World.sends() == 6
+    }
+}
+
+test "haunt gives up for good, until it is cleared" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        assert haunted(2, 100)? == .Err(.TimedOut)
+        assert (try haunted(2, 100)) == .Err(.Spent("fetch"))
+        assert World.sends() == 2
+        assert haunted(3, 100)? == .Err(.TimedOut)
+        assert World.sends() == 3
+        clear("fetch")?
+        assert haunted(2, 4)? == .Ok(5)
+    }
+}
+
+/// However the power fails, all lives together make at most five tries.
+priv layer Target.Haunt: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, World } {
+    fn setup() fails { std.sys.IoError } { World.reset() }
+    fn run() fails { std.sys.IoError } {
+        let _ = haunted(5, 100) catch { _ => fail std.sys.io(.Invalid, "/journal") }
+        World.note_returned()
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let before = World.sends()
+        match (try haunted(5, 100)) {
+            .Ok(r) => { if r != .Err(.TimedOut) || World.returned() > 0 { return false } }
+            .Err(.Spent(_)) => { if World.sends() != before { return false } }
+            .Err(_) => return false
+        }
+        World.sends() <= 5
+    }
+}
+
+test "crashing doesn't win haunt more tries, wherever the power fails" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Haunt } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 0
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}

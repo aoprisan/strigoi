@@ -1,0 +1,345 @@
+namespace strigoi
+
+/// What to do with a step that started in an earlier life but has no recorded result.
+@derive(Copy, Eq, Show)
+pub enum Policy {
+    /// Never run it again on our own: fail `Halt.InDoubt` and let someone find out what happened.
+    Once
+    /// Run it again. Only for work that is safe to repeat.
+    Retry
+}
+
+/// Why a run stopped. Each `str` is the step's name.
+@derive(Eq, Show)
+pub enum Halt {
+    /// A `.Once` step started but its result was never recorded. It may or may not have taken effect.
+    InDoubt(str)
+    /// This life already used the step's name. A result belongs to one step only.
+    Reused(str)
+    /// The recorded result doesn't decode as the type the step returns now.
+    Corrupt(str)
+    /// The run's steps came back in a different order: another step holds this one's place, or this
+    /// step held another place before. The code changed, or it branched on something unrecorded.
+    Diverged(str)
+    /// The run has no step of this name, so there is nothing to settle or clear.
+    Unknown(str)
+    /// The step recorded its own result, which `settle` won't overwrite.
+    Finished(str)
+    /// [[strigoi.haunt]] has used up every try, in this life or earlier ones.
+    Spent(str)
+    /// The journal could not be read or written.
+    Store(kv.Error)
+}
+
+/// How far a recorded step got.
+@derive(Copy, Eq, Show)
+pub enum State {
+    /// It started, and nothing says how it ended: it failed, was cut off, or is in doubt.
+    Started
+    /// It recorded its own result.
+    Done
+    /// Someone recorded its result with [[strigoi.Life.settle]].
+    Settled
+}
+
+/// A recorded step: its name, its place in the run (from 0) and how far it got.
+@derive(Eq, Show)
+pub struct Trace {
+    pub name: str
+    pub at: u64
+    pub state: State
+}
+
+/// One process's hold on a run: opened by [[strigoi.rise]], closed by [[strigoi.Life.rest]].
+pub linear struct Life {
+    priv db: Journal
+    /// What every key of this run starts with.
+    priv root: Vec<u8>
+    priv seen: Set<str>
+    /// Names by place, as recorded when this life began.
+    priv past: Map<u64, str>
+    /// The place of the next step.
+    priv at: u64
+}
+
+/// Opens the journal in `dir` for `run`. The directory is locked until the life rests, so a
+/// second process fails with `Halt.Store(.Locked)`.
+pub fn rise(dir: str, run: str) -> Life needs { std.sys.Fs } fails { Halt } {
+    let db = open_journal(dir)?
+    errdefer { let _ = try close_journal(move db) }
+    let root = run_root(run)
+    let past = past_of(db, root)?
+    Life { db, root, seen: Set.new(), past, at: 0 }
+}
+
+/// Points a life at the run whose keys start with `root`, as if it had just risen.
+priv fn enter(mut l: Life, move root: Vec<u8>) needs { std.sys.Fs } fails { Halt } {
+    l.past = past_of(l.db, root)?
+    l.root = move root
+    l.seen = Set.new()
+    l.at = 0
+}
+
+priv fn past_of(db: Journal, root: [u8]) -> Map<u64, str> needs { std.sys.Fs } fails { Halt } {
+    let past: Map<u64, str> = Map.new()
+    for t in read_traces(db, root)? { past.insert(t.at, t.name.clone()) }
+    past
+}
+
+/// Closes the journal. A life must rest on every path; `defer Life.rest(move l)?` covers them all.
+pub fn Life.rest(move l: Life) needs { std.sys.Fs } fails { Halt } {
+    let Life { db, .. } = move l
+    close_journal(move db)?
+}
+
+/// Runs `op` and records its result, or returns the recorded result if an earlier life finished it.
+///
+/// The start is on disk before `op` runs, and the result is on disk before `step` returns. If `op`
+/// fails, the step stays started: a timeout doesn't prove that nothing happened.
+///
+/// Steps must come back in the order they were first reached, or the life halts as `Diverged`. So
+/// choose what to run next from recorded results only: if a failure should lead to another step,
+/// return it from `op` as a value.
+///
+/// Errors raised by `op` pass through unchanged. Catch them with a block, `try { step(..)? } catch
+/// { .. }`: the short form `try step(..)` takes one error type, and `op`'s comes on top of `Halt`.
+pub fn step<T: std.Json>(mut l: Life, name: str, policy: Policy, op: () -> T fails E) -> T needs { std.sys.Fs } fails { Halt, E } {
+    let at = l.claim(name)?
+    match l.lookup(name, "done")? {
+        .Some(raw) => return std.json.decode_bytes<T>(raw) catch { _ => fail Halt.Corrupt(name.clone()) }
+        .None => {}
+    }
+    if policy == .Once && l.lookup(name, "started")?.is_some() { fail Halt.InDoubt(name.clone()) }
+    l.begin(name, at)?
+    let value = op()?
+    let text = std.json.encode(value)
+    l.mark(name, "done", std.bytes.of_str(text))?
+    value
+}
+
+/// How [[strigoi.haunt]] keeps trying.
+@derive(Copy, Eq, Show)
+pub struct Haunting {
+    /// Tries in total, over all lives.
+    pub tries: u64 = 5
+    /// The wait after the first failure. It doubles after each one, up to `longest`.
+    pub pause: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
+    pub longest: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
+}
+
+/// A step that won't let go: runs `op` until it succeeds or the tries run out. Each try is counted
+/// on disk before it runs, so crashing in a loop uses up tries too. `op` may run many times: use it
+/// only for work that is safe to repeat. It returns a `Result`, as in `{ => try fetch() }`.
+///
+/// When the last try fails, you get its error. Later lives halt as `Spent` without trying, until
+/// someone clears or settles the step.
+pub fn haunt<T: std.Json, F>(mut l: Life, name: str, how: Haunting, op: () -> Result<T, F>) -> Result<T, F> needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let at = l.claim(name)?
+    match l.lookup(name, "done")? {
+        .Some(raw) => return .Ok(std.json.decode_bytes<T>(raw) catch { _ => fail Halt.Corrupt(name.clone()) })
+        .None => {}
+    }
+    let tried: u64 = match l.lookup(name, "tries")? {
+        .Some(raw) => std.json.decode_bytes<u64>(raw) catch { _ => fail Halt.Corrupt(name.clone()) }
+        .None => 0
+    }
+    if tried >= how.tries { fail Halt.Spent(name.clone()) }
+    let pause = how.pause
+    while true {
+        tried += 1
+        let batch = kv.WriteBatch.new()
+        batch.put(key_of(l.root, name, "started"), place_bytes(at))
+        batch.put(key_of(l.root, name, "tries"), std.bytes.of_str(std.json.encode(tried)))
+        write_journal(mut l.db, batch)?
+        match move op() {
+            .Ok(value) => {
+                l.mark(name, "done", std.bytes.of_str(std.json.encode(value)))?
+                return .Ok(value)
+            }
+            .Err(e) => if tried >= how.tries { return .Err(e) }
+        }
+        std.sys.Clock.sleep(pause)
+        pause = if pause.ns < how.longest.ns / 2 { std.time.Duration { ns: pause.ns * 2 } } else { how.longest }
+    }
+    fail Halt.Spent(name.clone())
+}
+
+/// Waits until `deadline`, as a step called `name`. The first life to get here records its deadline;
+/// later lives wait for that one and ignore their own, so a restart waits only for the time left,
+/// and not at all if the deadline has passed.
+///
+/// `settle` it with any value to skip the wait, or `clear` it to set a new deadline.
+///
+/// It follows the wall clock, since a monotonic clock doesn't survive a reboot. It wakes at least
+/// once a minute to read the clock again, so it notices a clock change or a suspend.
+pub fn sleep_until(mut l: Life, name: str, deadline: std.time.Timestamp) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let at = l.claim(name)?
+    if l.lookup(name, "done")?.is_some() { return }
+    let until = match l.lookup(name, "until")? {
+        .Some(raw) => std.json.decode_bytes<i64>(raw) catch { _ => fail Halt.Corrupt(name.clone()) }
+        .None => {
+            let batch = kv.WriteBatch.new()
+            batch.put(key_of(l.root, name, "started"), place_bytes(at))
+            batch.put(key_of(l.root, name, "until"), std.bytes.of_str(std.json.encode(deadline.ns)))
+            write_journal(mut l.db, batch)?
+            deadline.ns
+        }
+    }
+    while true {
+        let now = std.sys.Clock.wall()
+        if now.ns >= until { break }
+        let left = std.time.between(now, std.time.Timestamp { ns: until })
+        let minute = std.time.seconds(60)
+        std.sys.Clock.sleep(if left.ns < minute.ns { left } else { minute })
+    }
+    l.mark(name, "done", std.bytes.of_str(std.json.encode(until)))?
+}
+
+/// Records `value` as the result of a step that started but never finished, once someone has found
+/// out what really happened. A later life then returns it without running the step. The value must
+/// encode as the type the step returns; settle again to correct it.
+pub fn Life.settle<T: std.Json>(mut l: Life, name: str, value: T) needs { std.sys.Fs } fails { Halt } {
+    match l.state_of(name)? {
+        .None => fail Halt.Unknown(name.clone())
+        .Some(.Done) => fail Halt.Finished(name.clone())
+        .Some(_) => {}
+    }
+    let batch = kv.WriteBatch.new()
+    batch.put(key_of(l.root, name, "done"), std.bytes.of_str(std.json.encode(value)))
+    batch.put(key_of(l.root, name, "settled"), [])
+    write_journal(mut l.db, batch)?
+}
+
+/// Forgets a step, so that a later life runs it again whatever its policy. Clear a `.Once` step only
+/// after checking that it had no effect, or that repeating it is safe. This forgets a finished
+/// step's result too, but leaves the steps after it alone.
+pub fn Life.clear(mut l: Life, name: str) needs { std.sys.Fs } fails { Halt } {
+    if l.state_of(name)?.is_none() { fail Halt.Unknown(name.clone()) }
+    if l.place_of(name)? is .Some(at) { let _ = l.past.remove(at) }
+    let prefix = std.bytes.Bytes.new()
+    prefix.push_bytes(l.root)
+    push_part(mut prefix, name)
+    let batch = kv.WriteBatch.new()
+    forget(l.db, mut batch, prefix)?
+    write_journal(mut l.db, batch)?
+}
+
+/// An idempotency key to send with a step's request, so the other side can drop a repeat. It is 64
+/// hex digits and depends only on the run id and the step name: the same in every life, and after
+/// `clear`. Two journals that share a run id share keys, so make run ids unique.
+pub fn Life.key(l: Life, name: str) -> str {
+    std.enc.hex_32(std.crypto.sha256(key_of(l.root, name, "key")))
+}
+
+/// The run's recorded steps, in the order they were first reached.
+pub fn Life.steps(l: Life) -> Vec<Trace> needs { std.sys.Fs } fails { Halt } {
+    read_traces(l.db, l.root)?
+}
+
+/// Takes `name` for this life and returns its place in the run. It stays taken even if the step
+/// then fails.
+priv fn Life.claim(mut l: Life, name: str) -> u64 needs { std.sys.Fs } fails { Halt } {
+    if l.seen.contains(name) { fail Halt.Reused(name.clone()) }
+    let at = l.at
+    if l.past.get_view(at) is .Some(before) && before != name { fail Halt.Diverged(name.clone()) }
+    if l.place_of(name)? is .Some(before) && before != at { fail Halt.Diverged(name.clone()) }
+    let _ = l.seen.insert(name.clone())
+    l.at += 1
+    at
+}
+
+priv fn Life.begin(mut l: Life, name: str, at: u64) needs { std.sys.Fs } fails { Halt } {
+    l.mark(name, "started", place_bytes(at))?
+}
+
+priv fn Life.place_of(mut l: Life, name: str) -> Option<u64> needs { std.sys.Fs } fails { Halt } {
+    let .Some(raw) = l.lookup(name, "started")? else { return .None }
+    .Some(place_from(raw) ?? { fail Halt.Corrupt(name.clone()) })
+}
+
+priv fn Life.state_of(mut l: Life, name: str) -> Option<State> needs { std.sys.Fs } fails { Halt } {
+    if l.lookup(name, "started")?.is_none() { return .None }
+    if l.lookup(name, "settled")?.is_some() { return .Some(.Settled) }
+    if l.lookup(name, "done")?.is_some() { return .Some(.Done) }
+    .Some(.Started)
+}
+
+priv fn place_bytes(at: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_u64_be(at)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn place_from(raw: [u8]) -> Option<u64> {
+    let r = std.bytes.Reader.new(raw)
+    r.u64_be()
+}
+
+priv fn read_traces(db: Journal, root: [u8]) -> Vec<Trace> needs { std.sys.Fs } fails { Halt } {
+    let entries = scan_journal(db, root)?
+    let out: Vec<Trace> = []
+    let done: Set<str> = Set.new()
+    let settled: Set<str> = Set.new()
+    for e in entries {
+        let r = std.bytes.Reader.new(e.key[root.len()..])
+        let name = take_part(mut r) ?? { fail Halt.Corrupt("") }
+        let field = take_part(mut r) ?? { fail Halt.Corrupt(name) }
+        if field == "started" {
+            let at = place_from(e.value) ?? { fail Halt.Corrupt(name) }
+            out.push(Trace { name, at, state: .Started })
+        } else if field == "done" {
+            let _ = done.insert(name)
+        } else if field == "settled" {
+            let _ = settled.insert(name)
+        }
+    }
+    for t in mut out {
+        if settled.contains(t.name) { t.state = .Settled } else if done.contains(t.name) { t.state = .Done }
+    }
+    out.sort_by_key { t => t.at }
+    out
+}
+
+priv fn take_part(mut r: std.bytes.Reader) -> Option<str> {
+    let n = r.u32_be()?
+    let raw = r.take(n.to_u64())?
+    (try std.bytes.to_str(raw)).ok()
+}
+
+priv fn Life.lookup(mut l: Life, name: str, field: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Halt } {
+    let k = key_of(l.root, name, field)
+    read_journal(mut l.db, k)?
+}
+
+priv fn Life.mark(mut l: Life, name: str, field: str, val: [u8]) needs { std.sys.Fs } fails { Halt } {
+    let batch = kv.WriteBatch.new()
+    batch.put(key_of(l.root, name, field), val)
+    write_journal(mut l.db, batch)?
+}
+
+/// Adds a delete to `batch` for every key that starts with `prefix`.
+priv fn forget(db: Journal, mut batch: kv.WriteBatch, prefix: [u8]) needs { std.sys.Fs } fails { Halt } {
+    for e in scan_journal(db, prefix)? { batch.delete(e.key) }
+}
+
+/// An ordinary run. Its first byte is always 0, since a key is shorter than 64 KiB; crypt keys start
+/// with a letter.
+priv fn run_root(run: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    push_part(mut out, run)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Each part carries its length, so ("a", "bc") and ("ab", "c") can't share a key.
+priv fn key_of(root: [u8], name: str, field: str) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(root)
+    push_part(mut out, name)
+    push_part(mut out, field)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn push_part(mut out: std.bytes.Bytes, part: str) {
+    out.push_u32_be(part.len().to_u32())
+    out.push_str(part)
+}

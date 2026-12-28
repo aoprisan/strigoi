@@ -1,0 +1,26 @@
+/// A coven that passes coins around and can't be killed.
+namespace coven
+
+/// Raises the coven and lets it work until nobody has a letter left.
+priv fn night(dir: str) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { strigoi.Halt } {
+    let c = strigoi.Crypt.open(dir)?
+    defer strigoi.Crypt.seal(move c)?
+    deal(mut c)?
+    std.sys.Stdio.eprintln("awake")
+    while round(mut c)? {}
+    for name in members() {
+        let p = c.look<Purse>(name)? ?? Purse { kept: [], passed: 0 }
+        std.sys.Stdio.eprintln("  $name passed ${p.passed} coins on and kept ${p.kept}")
+    }
+    adds_up(mut c)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.len() != 1 { std.sys.Stdio.eprintln("usage: coven DIR"); return 2 }
+        try {
+            if night(args[0])? { 0 } else { std.sys.Stdio.eprintln("  the coins don't add up"); 1 }
+        } catch { h => { std.sys.Stdio.eprintln("coven: $h"); 3 } }
+    }
+}

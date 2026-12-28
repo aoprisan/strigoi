@@ -1,0 +1,77 @@
+/// One flex activation: the grid operator asks for 50 kW and a battery delivers it.
+namespace demo
+
+pub const RUN: str = "activation-2026-001"
+pub const POWER_KW: u64 = 50
+
+/// Runs the activation in `dir`. When a step named `pause` has done its work, it hangs before
+/// returning, so that a kill lands between the effect and its record.
+pub fn activate(dir: str, pause: str) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { strigoi.Halt, Fault } {
+    let l = strigoi.rise(std.path.join(dir, "journal"), RUN)?
+    defer strigoi.Life.rest(move l)?
+    for t in l.steps()? {
+        match t.state {
+            .Started => say("  open  ${t.name}: started earlier, no result recorded")
+            .Done => say("  skip  ${t.name}: already done")
+            .Settled => say("  skip  ${t.name}: result settled by hand")
+        }
+    }
+
+    // The grid operator drops repeated keys, so asking again is safe.
+    let reserve_key = l.key("reserve")
+    let _ = strigoi.step(mut l, "reserve", .Retry) { =>
+        say("  run   reserve")
+        site_ask(dir, reserve_key, "reserve $POWER_KW kW")?
+        hang(pause == "reserve")
+        POWER_KW
+    }?
+
+    // The battery obeys every setpoint it hears, so this one must not repeat on its own.
+    let sent = strigoi.step(mut l, "send setpoint", .Once) { =>
+        say("  run   send setpoint")
+        site_tell(dir, "setpoint $POWER_KW kW")?
+        hang(pause == "send setpoint")
+        POWER_KW
+    }?
+
+    // Only reads, so it can start over.
+    let measured = strigoi.step(mut l, "wait for ack", .Retry) { =>
+        say("  run   wait for ack")
+        hang(pause == "wait for ack")
+        wait_for_ack(dir, sent)?
+    }?
+
+    let confirm_key = l.key("confirm")
+    let _ = strigoi.step(mut l, "confirm", .Retry) { =>
+        say("  run   confirm")
+        site_ask(dir, confirm_key, "confirm $measured kW")?
+        hang(pause == "confirm")
+        measured
+    }?
+
+    let settle_key = l.key("settle")
+    strigoi.step(mut l, "settle", .Retry) { =>
+        say("  run   settle")
+        site_ask(dir, settle_key, "settle $measured kW")?
+        hang(pause == "settle")
+        measured
+    }?
+}
+
+/// The battery acknowledges once it has the setpoint. Gives up after about two seconds.
+priv fn wait_for_ack(dir: str, kw: u64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Fault } {
+    for _ in 0u64..10u64 {
+        if site_log(dir)?.contains("setpoint $kw kW") { return kw }
+        std.sys.Clock.sleep(std.time.millis(200))
+    }
+    fail Fault { msg: "the battery didn't acknowledge" }
+}
+
+priv fn hang(yes: bool) needs { std.sys.Clock, std.sys.Stdio } {
+    if yes {
+        say("  ...   hanging here, waiting to be killed")
+        std.sys.Clock.sleep(std.time.seconds(60))
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }

@@ -1,0 +1,231 @@
+/// Tend a strigoi journal: see what is stuck, and decide what happened
+namespace sexton
+
+@derive(cli.Command)
+@cli.Command(name: "sexton", version: "0.2.0")
+priv enum Cli {
+    /// List the runs and how far each one got
+    Runs {
+        @cli.Command(positional: true, help: "The journal's directory")
+        dir: str,
+    }
+    /// List the actors: state, letters waiting, letters staked
+    Tombs {
+        @cli.Command(positional: true, help: "The journal's directory")
+        dir: str,
+    }
+    /// List the steps of a run, or of the letter an actor is stuck on
+    Steps {
+        @cli.Command(positional: true, help: "The journal's directory")
+        dir: str,
+        @cli.Command(help: "The run", value_name: "ID")
+        run: Option<str>,
+        @cli.Command(help: "The actor", value_name: "NAME")
+        actor: Option<str>,
+    }
+    /// Record the result of an unfinished step, once you know what really happened
+    Settle {
+        @cli.Command(positional: true, help: "The journal's directory")
+        dir: str,
+        @cli.Command(positional: true, help: "The step")
+        step: str,
+        @cli.Command(positional: true, help: "Its result as JSON, of the type the step returns")
+        json: str,
+        @cli.Command(help: "The run", value_name: "ID")
+        run: Option<str>,
+        @cli.Command(help: "The actor", value_name: "NAME")
+        actor: Option<str>,
+    }
+    /// Forget a step, so that it runs again. Check first that repeating it is safe
+    Clear {
+        @cli.Command(positional: true, help: "The journal's directory")
+        dir: str,
+        @cli.Command(positional: true, help: "The step")
+        step: str,
+        @cli.Command(help: "The run", value_name: "ID")
+        run: Option<str>,
+        @cli.Command(help: "The actor", value_name: "NAME")
+        actor: Option<str>,
+    }
+    /// Forget a finished run. If its id is used again, everything runs again
+    Bury {
+        @cli.Command(positional: true, help: "The journal's directory")
+        dir: str,
+        @cli.Command(positional: true, help: "The run")
+        run: str,
+    }
+    /// Set aside the letter an actor is stuck on, so that it can go on with the next
+    Stake {
+        @cli.Command(positional: true, help: "The journal's directory")
+        dir: str,
+        @cli.Command(positional: true, help: "The actor")
+        actor: str,
+    }
+    /// Put a staked letter back
+    Unstake {
+        @cli.Command(positional: true, help: "The journal's directory")
+        dir: str,
+        @cli.Command(positional: true, help: "The actor")
+        actor: str,
+        @cli.Command(positional: true, help: "The letter's number")
+        number: u64,
+    }
+    /// Destroy a staked letter for good
+    Burn {
+        @cli.Command(positional: true, help: "The journal's directory")
+        dir: str,
+        @cli.Command(positional: true, help: "The actor")
+        actor: str,
+        @cli.Command(positional: true, help: "The letter's number")
+        number: u64,
+    }
+}
+
+/// A message ready to print.
+@derive(Eq, Show)
+priv struct Fault { priv msg: str }
+
+/// Whose steps: a run's, or those of the letter an actor is stuck on.
+@derive(Eq, Show)
+priv enum Owner { Run(str), Actor(str) }
+
+priv fn owner_of(run: Option<str>, actor: Option<str>) -> Owner fails { Fault } {
+    match (run, actor) {
+        (.Some(r), .None) => .Run(r.clone())
+        (.None, .Some(a)) => .Actor(a.clone())
+        _ => fail Fault { msg: "give either --run or --actor" }
+    }
+}
+
+priv fn tend(c: Cli) needs { std.sys.Fs, std.sys.Stdio } fails { strigoi.Halt, Fault } {
+    match c {
+        .Runs { dir } => runs(dir)?
+        .Tombs { dir } => tombs(dir)?
+        .Steps { dir, run, actor } => steps(dir, owner_of(run, actor)?)?
+        .Settle { dir, step, json, run, actor } => {
+            let value = std.json.Value.parse(json) catch { _ => fail Fault { msg: "not JSON: $json" } }
+            with_steps(dir, owner_of(run, actor)?) { l => l.settle(step, value)? }?
+            say("$step: settled as $json")?
+        }
+        .Clear { dir, step, run, actor } => {
+            with_steps(dir, owner_of(run, actor)?) { l => l.clear(step)? }?
+            say("$step: cleared, it will run again")?
+        }
+        .Bury { dir, run } => {
+            with_crypt(dir) { c => c.bury(run)? }?
+            say("$run: buried")?
+        }
+        .Stake { dir, actor } => {
+            let number = with_crypt(dir) { c => c.stake(actor)? }?
+            say("$actor: letter $number staked")?
+        }
+        .Unstake { dir, actor, number } => {
+            with_crypt(dir) { c => c.unstake(actor, number)? }?
+            say("$actor: letter $number is back in the mailbox")?
+        }
+        .Burn { dir, actor, number } => {
+            with_crypt(dir) { c => c.burn(actor, number)? }?
+            say("$actor: letter $number burned")?
+        }
+    }
+}
+
+priv fn runs(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { strigoi.Halt, Fault } {
+    let all = with_crypt(dir) { c => c.runs()? }?
+    for run in all {
+        let traces = with_steps(dir, .Run(run.clone())) { l => l.steps()? }?
+        let open: u64 = 0
+        for t in traces { if t.state == .Started { open += 1 } }
+        say("$run: ${count(traces.len(), "step")}${if open > 0 { ", $open unfinished" } else { "" }}")?
+    }
+}
+
+priv fn tombs(dir: str) needs { std.sys.Fs, std.sys.Stdio } fails { strigoi.Halt, Fault } {
+    let all = with_crypt(dir) { c => c.tombs()? }?
+    for t in all {
+        say("${t.name}: ${t.state ?? "no state yet"}")?
+        if t.waiting > 0 { say("  ${count(t.waiting, "letter")} waiting")? }
+        for number in t.staked { say("  letter $number staked")? }
+    }
+}
+
+priv fn steps(dir: str, owner: Owner) needs { std.sys.Fs, std.sys.Stdio } fails { strigoi.Halt, Fault } {
+    let traces = with_steps(dir, owner) { l => l.steps()? }?
+    if owner is .Run(run) && traces.is_empty() { fail Fault { msg: "no run called '$run'" } }
+    for t in traces { say("${t.at + 1}. ${t.name}: ${label(t.state)}")? }
+}
+
+priv fn label(s: strigoi.State) -> str {
+    match s {
+        .Started => "started, no result"
+        .Done => "done"
+        .Settled => "settled by hand"
+    }
+}
+
+priv fn count(n: u64, what: str) -> str { "$n $what${if n == 1 { "" } else { "s" }}" }
+
+/// Opening a journal creates it, which is the last thing a mistyped path needs.
+priv fn check_dir(dir: str) needs { std.sys.Fs } fails { Fault } {
+    let there = std.sys.Fs.exists(std.path.join(dir, "CURRENT")) catch { std.sys.IoError { .. } => false }
+    if !there { fail Fault { msg: "no journal in $dir" } }
+}
+
+priv fn with_crypt<T>(dir: str, use: (mut strigoi.Crypt) -> T fails E) -> T needs { std.sys.Fs } fails { strigoi.Halt, Fault, E } {
+    check_dir(dir)?
+    let c = strigoi.Crypt.open(dir)?
+    defer strigoi.Crypt.seal(move c)?
+    use(mut c)?
+}
+
+priv fn with_steps<T>(dir: str, owner: Owner, use: (mut strigoi.Life) -> T fails E) -> T needs { std.sys.Fs } fails { strigoi.Halt, Fault, E } {
+    match owner {
+        .Run(run) => {
+            check_dir(dir)?
+            let l = strigoi.rise(dir, run)?
+            defer strigoi.Life.rest(move l)?
+            use(mut l)?
+        }
+        .Actor(actor) => {
+            check_dir(dir)?
+            let c = strigoi.Crypt.open(dir)?
+            defer strigoi.Crypt.seal(move c)?
+            c.visit(actor, use)?
+        }
+    }
+}
+
+priv fn say(line: str) needs { std.sys.Stdio } fails { Fault } {
+    std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => fail Fault { msg: "writing output" } }
+}
+
+priv fn explain(h: strigoi.Halt) -> str {
+    match h {
+        .InDoubt(name) => "'$name' has no result yet: settle or clear it first"
+        .Unknown(name) => "nothing here called '$name'"
+        .Finished(name) => "'$name' recorded its own result, which stays"
+        .Corrupt(name) => "a record of '$name' can't be read"
+        .Store(.Locked) => "the journal is in use: stop the process that holds it first"
+        _ => "$h"
+    }
+}
+
+/// Runs a command. Every way it can fail becomes one line for the operator.
+priv fn work(c: Cli) needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    try { tend(c)? } catch {
+        Fault { msg } => fail Fault { msg }
+        h => fail Fault { msg: explain(h) }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try {
+            work(cli.parse<Cli>(std.os.args())?)?
+            0
+        } catch {
+            Fault { msg } => { std.sys.Stdio.eprintln("sexton: $msg"); 1 }
+            u => cli.report(u)
+        }
+    }
+}

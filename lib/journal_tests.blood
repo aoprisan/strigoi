@@ -1,0 +1,125 @@
+namespace strigoi
+
+/// Three results of a size that makes each write straddle a sector.
+priv fn fill() needs { std.sys.Fs } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    for n in ["a", "b", "c"] { let _ = step(mut l, n, .Once) { => std.text.repeat(n, 700) }? }
+}
+
+priv fn log_path() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let log = ""
+    for e in std.sys.Fs.list("/journal")? { if e.name.ends_with(".log") { log = "/journal/${e.name}" } }
+    log
+}
+
+test "a torn write at the end is cut off, and what was acknowledged stays" {
+    provide { std.sys.MemFs } {
+        fill()?
+        let log = log_path()?
+        let good = std.sys.Fs.read(log)?
+        // The next write got as far as its last sector only.
+        let torn = good.clone()
+        torn.append_move(Vec.filled<u8>(700, 0))
+        torn.append_move(Vec.filled<u8>(300, 0xEE))
+        std.sys.Fs.write(log, torn)?
+        assert kv_refuses()
+        fill()?
+        assert std.sys.Fs.read(log)? == good
+    }
+}
+
+test "damage to what was acknowledged is refused, and left as it was" {
+    provide { std.sys.MemFs } {
+        fill()?
+        let log = log_path()?
+        let bad = std.sys.Fs.read(log)?
+        bad[900] = bad[900] ^ 0xFF
+        std.sys.Fs.write(log, bad)?
+        assert (try fill()) == .Err(.Store(.Corrupt))
+        assert std.sys.Fs.read(log)? == bad
+    }
+}
+
+test "without a tail record, a torn log is refused rather than guessed at" {
+    provide { std.sys.MemFs } {
+        fill()?
+        let log = log_path()?
+        let torn = std.sys.Fs.read(log)?
+        torn.append_move(Vec.filled<u8>(700, 0))
+        torn.append_move(Vec.filled<u8>(300, 0xEE))
+        std.sys.Fs.write(log, torn)?
+        std.sys.Fs.remove("/journal/strigoi.tail")?
+        assert (try fill()) == .Err(.Store(.Corrupt))
+    }
+}
+
+test "a log shorter than what was acknowledged is refused" {
+    provide { std.sys.MemFs } {
+        fill()?
+        let log = log_path()?
+        let whole = std.sys.Fs.read(log)?
+        std.sys.Fs.write(log, whole.slice(0, whole.len() - 100))?
+        assert (try fill()) == .Err(.Store(.Corrupt))
+        assert (try fill()) == .Err(.Store(.Corrupt))
+    }
+}
+
+test "a half-written mark is ignored" {
+    provide { std.sys.MemFs } {
+        fill()?
+        let mark = std.sys.Fs.read("/journal/strigoi.tail")?
+        assert mark.len() == SECTOR
+        mark[9] = mark[9] ^ 0xFF
+        std.sys.Fs.write("/journal/strigoi.tail", mark)?
+        fill()?
+        assert std.sys.Fs.read("/journal/strigoi.tail")? != mark
+    }
+}
+
+test "a result that a later life has seen survives a second crash" {
+    provide { std.sys.MemFs } {
+        assert record("one", "x", 1)? == 1
+        let mark = std.sys.Fs.read("/journal/strigoi.tail")?
+        assert record("two", "x", 2)? == 2
+        // First crash: "two" is in the log, but the mark for it was lost. A new life finds it.
+        std.sys.Fs.write("/journal/strigoi.tail", mark)?
+        assert record("two", "x", 9)? == 2
+        // Second crash: the next write is torn.
+        let log = log_path()?
+        let torn = std.sys.Fs.read(log)?
+        torn.append_move(Vec.filled<u8>(700, 0))
+        torn.append_move(Vec.filled<u8>(300, 0xEE))
+        std.sys.Fs.write(log, torn)?
+        assert record("two", "x", 9)? == 2
+    }
+}
+
+test "a journal too big for one log keeps every result" {
+    provide { std.sys.MemFs } {
+        let first = log_after_big_steps()?
+        assert first != log_path()?
+        let l = rise("/journal", "big")?
+        defer Life.rest(move l)?
+        for i in 0u64..10u64 {
+            let kept = step(mut l, "s$i", .Once) { => "" }?
+            assert kept.len() == 1_000_000 && kept.byte(0) == '0' + i.to_u8()
+        }
+    }
+}
+
+/// Ten steps of a megabyte each. Returns the log's path after the first.
+priv fn log_after_big_steps() -> str needs { std.sys.Fs } fails { Halt, std.sys.IoError } {
+    let l = rise("/journal", "big")?
+    defer Life.rest(move l)?
+    let first = ""
+    for i in 0u64..10u64 {
+        let _ = step(mut l, "s$i", .Once) { => std.text.repeat("$i", 1_000_000) }?
+        if i == 0 { first = log_path()? }
+    }
+    first
+}
+
+priv fn kv_refuses() -> bool needs { std.sys.Fs } {
+    try { kv.KvDb.close(open_kv("/journal")?)?; false } catch { e => e is kv.Error.Corrupt }
+}
