@@ -201,8 +201,11 @@ pub fn step<T: std.Json>(mut l: Life, name: str, policy: Policy, op: () -> T fai
 /// How [[strigoi.haunt]] keeps trying.
 @derive(Copy, Eq, Show)
 pub struct Haunting {
-    /// Tries in total, over all lives.
+    /// Tries in total, over all lives, or in each one with `every_life`.
     pub tries: u64 = 5
+    /// Whether every life starts counting anew. Then an outage can't use the tries up for good, but
+    /// nothing stops a process that crashes on every try, except whoever restarts it.
+    pub every_life: bool = false
     /// The wait after the first failure. It doubles after each one, up to `longest`.
     pub pause: std.time.Duration = std.time.Duration { ns: 1_000_000_000 }
     pub longest: std.time.Duration = std.time.Duration { ns: 60_000_000_000 }
@@ -213,7 +216,8 @@ pub struct Haunting {
 /// only for work that is safe to repeat. It returns a `Result`, as in `{ => try fetch() }`.
 ///
 /// When the last try fails, you get its error. Later lives halt as `Spent` without trying, until
-/// someone clears or settles the step.
+/// someone clears or settles the step. With `every_life`, later lives try again instead. So let that
+/// error end the run's life: it isn't recorded, and the next life may get a result.
 ///
 /// Between tries it sleeps through `std.sys.Clock`. Whoever watches this process for signs of life hears
 /// nothing meanwhile: see "Waiting under a watchdog" in the README.
@@ -228,10 +232,14 @@ pub fn haunt<T: std.Json, F>(mut l: Life, name: str, how: Haunting, op: () -> Re
         .Some(raw) => std.json.decode_bytes<u64>(raw) catch { _ => fail Halt.Corrupt(full.clone()) }
         .None => 0
     }
-    if tried >= how.tries { fail Halt.Spent(full.clone()) }
+    // The tries of earlier lives that count.
+    let before = if how.every_life { 0 } else { tried }
+    if before >= how.tries { fail Halt.Spent(full.clone()) }
+    let left = how.tries - before
     let pause = how.pause
     while true {
         tried += 1
+        left -= 1
         let batch = kv.WriteBatch.new()
         if tried == 1 { batch.put(key_of(l.root, full, "started"), start_bytes(at, std.sys.Clock.wall())) }
         batch.put(key_of(l.root, full, "tries"), std.bytes.of_str(std.json.encode(tried)))
@@ -241,7 +249,7 @@ pub fn haunt<T: std.Json, F>(mut l: Life, name: str, how: Haunting, op: () -> Re
                 l.finish(full, std.json.encode(value))?
                 return .Ok(value)
             }
-            .Err(e) => if tried >= how.tries { return .Err(e) }
+            .Err(e) => if left == 0 { return .Err(e) }
         }
         std.sys.Clock.sleep(pause)
         pause = if pause.ns < how.longest.ns / 2 { std.time.Duration { ns: pause.ns * 2 } } else { how.longest }
@@ -551,6 +559,14 @@ pub fn Life.steps(l: Life) -> Vec<Trace> needs { std.sys.Fs } fails { Halt } {
 /// are for people to read, and nothing depends on them.
 pub fn Life.chronicle(l: Life) -> Vec<Deed> needs { std.sys.Fs } fails { Halt } {
     read_deeds(l.db, l.root)?
+}
+
+/// What the omen `name` asks, while it waits for an answer, and `.None` for anything else. The name is
+/// the one in `Halt.Awaiting`.
+pub fn Life.question(mut l: Life, name: str) -> Option<str> needs { std.sys.Fs } fails { Halt } {
+    if l.state_of(name)? != .Some(.Awaiting) { return .None }
+    let raw = l.lookup(name, "omen")? ?? { return .None }
+    .Some(std.text.from_utf8(raw) catch { _ => fail Halt.Corrupt(name.clone()) })
 }
 
 /// Takes `name` for this life and returns its place in the run. It stays taken even if the step

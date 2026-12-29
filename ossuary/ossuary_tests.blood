@@ -1,0 +1,274 @@
+namespace ossuary
+
+const ORDER: Order = Order { src: "/src", work: "/work", copies: 2, part: 1500 }
+
+/// The same with fewer parts.
+const NIGHT: Order = Order { src: "/src", work: "/work", copies: 2, part: 4000 }
+
+/// From 1970, where the test clock starts, to 2026-03-01 at noon.
+const NOON: std.time.Duration = std.time.Duration { ns: 1_772_366_400_000_000_000 }
+
+priv fn sources() needs { std.sys.Fs } fails { std.sys.IoError } {
+    lasting_dir("/src/a/empty")?
+    std.sys.Fs.write("/src/a/one", std.bytes.of_str("first"))?
+    std.sys.Fs.write("/src/zeros", Vec.filled<u8>(3000, 0x61))?
+    std.sys.Fs.write("/src/nothing", [])?
+    std.sys.Fs.symlink("../../etc/passwd", "/src/a/link")?
+    // Or a power cut could change the source after it was packed.
+    for dir in ["/src/a", "/src"] { sync_dir(dir)? }
+}
+
+/// Two backups from earlier nights, so that one is too many after tonight's.
+priv fn earlier() needs { std.sys.Fs } fails { std.sys.IoError } {
+    lasting_dir("/store")?
+    for day in ["2026-02-27", "2026-02-28"] { std.sys.Fs.write("/store/$day.tar", std.bytes.of_str("old"))? }
+}
+
+/// A path for each thing in a directory, with what it holds.
+priv fn tree(dir: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list(dir)? {
+        let path = std.path.join(dir, e.name)
+        match e.kind {
+            .Dir => { out.push("${e.name}/"); for line in tree(path)? { out.push("${e.name}/$line") } }
+            .Symlink => out.push("${e.name} -> ${std.sys.Fs.read_link(path)?}")
+            _ => out.push("${e.name} ${std.enc.hex_32(std.crypto.sha256(std.sys.Fs.read(path)?))}")
+        }
+    }
+    out.sort()
+    out
+}
+
+priv fn restores(key: str) -> bool needs { std.sys.Fs, Vault } fails { std.sys.IoError, Fault } {
+    std.sys.Fs.remove_tree("/back")?
+    let _ = restore(key, "/back")?
+    tree("/back")? == tree("/src")?
+}
+
+test "a backup asks before it deletes, and what it stores can be restored" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Vault.Folder("/store") } {
+        std.sys.Clock.Test.advance(NOON)
+        sources()?
+        earlier()?
+        assert nightly(ORDER)?
+        assert Vault.list()? == ["2026-02-27", "2026-02-28", "2026-03-01"]
+        assert restores("2026-03-01")?
+        assert !std.sys.Fs.exists("/work/2026-03-01.tar")?
+        // Starting again changes nothing while nobody has answered.
+        assert nightly(ORDER)?
+        assert Vault.list()?.len() == 3
+        answer("/work", "2026-03-01", true)?
+        assert nightly(ORDER)?
+        assert Vault.list()? == ["2026-02-28", "2026-03-01"]
+        assert with_crypt("/work") { c => c.fate("2026-03-01")? }? == .Some(.Finished)
+    }
+}
+
+test "without an answer, nothing is deleted and the next night asks again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Vault.Folder("/store") } {
+        std.sys.Clock.Test.advance(NOON)
+        sources()?
+        earlier()?
+        assert nightly(ORDER)?
+        std.sys.Clock.Test.advance(std.time.seconds(86_400))
+        assert nightly(ORDER)?
+        assert with_crypt("/work") { c => c.fate("2026-03-01")? }? == .Some(.Finished)
+        assert with_crypt("/work") { c => c.fate("2026-03-02")? }? == .Some(.Open)
+        assert Vault.list()?.len() == 4
+        answer("/work", "2026-03-02", true)?
+        assert nightly(ORDER)?
+        assert Vault.list()? == ["2026-03-01", "2026-03-02"]
+    }
+}
+
+/// Passes everything on to a folder, but breaks one thing: a byte on its way, or a part that is lost.
+priv layer Vault.Broken(dir: str, lost: u64, only: str): Vault needs { std.sys.Fs } {
+    fn put(key: str, number: u64, bytes: Vec<u8>) fails { Fault } {
+        let sent = bytes.clone()
+        if only == "" || key == only {
+            if lost == number { return }
+            if lost == 0 && number == 2 { sent[7] = sent[7] ^ 1 }
+        }
+        provide { Vault.Folder(dir.clone()) } { Vault.put(key, number, sent)? }
+    }
+    fn join(key: str, parts: u64) -> bool fails { Fault } { provide { Vault.Folder(dir.clone()) } { Vault.join(key, parts)? } }
+    fn publish(key: str, sha: str) fails { Fault } { provide { Vault.Folder(dir.clone()) } { Vault.publish(key, sha)? } }
+    fn read(key: str, at: u64, mut into: std.bytes.Bytes) -> u64 fails { Fault } { provide { Vault.Folder(dir.clone()) } { Vault.read(key, at, mut into)? } }
+    fn sha(key: str) -> str fails { Fault } { provide { Vault.Folder(dir.clone()) } { Vault.sha(key)? } }
+    fn list() -> Vec<str> fails { Fault } { provide { Vault.Folder(dir.clone()) } { Vault.list()? } }
+    fn remove(key: str) fails { Fault } { provide { Vault.Folder(dir.clone()) } { Vault.remove(key)? } }
+    fn drop(key: str) fails { Fault } { provide { Vault.Folder(dir.clone()) } { Vault.drop(key)? } }
+}
+
+test "a copy that isn't right is never shown, and a second attempt is made" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Clock.Test.advance(NOON)
+        sources()?
+        earlier()?
+        for lost in [0u64, 2] {
+            let work = "/work$lost"
+            provide { Vault.Broken("/store", lost, "2026-03-01") } {
+                assert nightly(Order { src: "/src", work: "$work", copies: 9, part: 1500 })?
+                assert Vault.list()? == ["2026-02-27", "2026-02-28", "2026-03-01.2"]
+                assert restores("2026-03-01.2")?
+                assert with_crypt(work) { c => c.fate("2026-03-01")? }? == .Some(.Undone)
+                assert std.sys.Fs.list("/store/incoming")?.is_empty()
+                assert std.sys.Fs.list(work)?.len() == 1
+                Vault.remove("2026-03-01.2")?
+            }
+        }
+    }
+}
+
+test "if both attempts go wrong, it says so and deletes nothing" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Vault.Broken("/store", 0, "") } {
+        std.sys.Clock.Test.advance(NOON)
+        sources()?
+        earlier()?
+        assert !nightly(ORDER)?
+        assert Vault.list()? == ["2026-02-27", "2026-02-28"]
+    }
+}
+
+test "a lost archive is noticed, and packed again under a new name" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Clock.Test.advance(NOON)
+        sources()?
+        // A file where the store should be keeps every upload from working.
+        std.sys.Fs.write("/store", [])?
+        provide { Vault.Folder("/store") } {
+            assert unreachable()?
+            std.sys.Fs.remove("/store")?
+            std.sys.Fs.remove("/work/2026-03-01.tar")?
+            assert nightly(ORDER)?
+            assert Vault.list()? == ["2026-03-01.2"]
+            assert restores("2026-03-01.2")?
+        }
+    }
+}
+
+/// Whether a night ends because the vault doesn't answer.
+priv fn unreachable() -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Vault } fails { strigoi.Halt } {
+    try { !nightly(ORDER)? } catch { Fault { .. } => true, _ => ? }
+}
+
+test "a vault that stays away for days doesn't use up the tries" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Clock.Test.advance(NOON)
+        sources()?
+        std.sys.Fs.write("/store", [])?
+        provide { Vault.Folder("/store") } {
+            for _ in 0u64..5 { assert unreachable()? }
+            std.sys.Fs.remove("/store")?
+            assert nightly(ORDER)?
+            // The same run got through.
+            assert Vault.list()? == ["2026-03-01"]
+            assert restores("2026-03-01")?
+        }
+    }
+}
+
+test "a damaged backup isn't restored" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Vault.Folder("/store") } {
+        std.sys.Clock.Test.advance(NOON)
+        sources()?
+        assert nightly(ORDER)?
+        let raw = std.sys.Fs.read("/store/2026-03-01.tar")?
+        raw[600] = raw[600] ^ 1
+        std.sys.Fs.write("/store/2026-03-01.tar", raw)?
+        assert (try restore("2026-03-01", "/back")).is_err()
+        assert !std.sys.Fs.exists("/back")?
+    }
+}
+
+/// Unpacks an archive with a single file called `name`.
+priv fn unpacks(name: str) -> bool needs { std.sys.Fs } fails { tar.Error } {
+    let out: Vec<u8> = []
+    let w = tar.Writer.with_options(tar_options())
+    w.write_entry(tar.Header.symlink("way out", "/etc"), [], mut out)?
+    w.write_entry(tar.Header.file(name, 1), [1u8], mut out)?
+    tar.Writer.finish(move w, mut out)?
+    (try unpack("/back") { at, buf =>
+        if at > 0 { return .Ok(0) }
+        for b in out { buf.push_byte(b) }
+        .Ok(out.len())
+    }).is_ok()
+}
+
+test "an archive can't write outside the directory it is unpacked into" {
+    for name in ["../up", "/abs", "a/../../up", "way out/passwd"] {
+        provide { std.sys.MemFs } {
+            std.sys.Fs.make_dir_all("/etc")?
+            assert !unpacks(name)?
+            assert std.sys.Fs.list("/etc")?.is_empty() && !std.sys.Fs.exists("/up")? && !std.sys.Fs.exists("/abs")?
+        }
+    }
+    provide { std.sys.MemFs } { assert unpacks("plain")? }
+}
+
+/// One night with an approval in it, on a disk that loses power at any write.
+priv layer Night(): std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
+    fn setup() fails { std.sys.IoError } { sources()?; earlier()? }
+    fn run() fails { std.sys.IoError } { if !whole_night() { fail std.sys.io(.Invalid, "") } }
+    fn verify() -> bool fails { std.sys.IoError } {
+        provide { Vault.Folder("/store") } {
+            // Before anyone goes on: whatever is shown is whole, and a deletion only follows tonight's backup.
+            let shown = (try Vault.list()).ok() ?? { return false }
+            let made = shown.contains("2026-03-01")
+            if made && !((try restores("2026-03-01")).ok() ?? false) { return false }
+            if !made && shown.len() != 2 { return false }
+            whole_night() && (try Vault.list()) == .Ok(["2026-02-28", "2026-03-01"]) && ((try restores("2026-03-01")).ok() ?? false)
+        }
+    }
+}
+
+priv fn whole_night() -> bool needs { std.sys.Fs, std.sys.Clock } {
+    provide { std.sys.Stdio.Null, Vault.Folder("/store") } {
+        let first = (try nightly(NIGHT)).ok() ?? false
+        // Refused if an earlier life has the answer already.
+        let _ = try answer("/work", "2026-03-01", true)
+        first && ((try nightly(NIGHT)).ok() ?? false)
+    }
+}
+
+/// Cuts the power after every fourth write, from `first` on, in 16 variants each. Four tests share the
+/// writes, since they can run side by side. Returns the cuts it made, or the first that did harm.
+priv fn sweep(first: u64) -> Result<u64, (u64, u64)> needs { std.sim.Disk, std.sim.CutSweepTarget } fails { std.sys.IoError } {
+    let cut = first
+    while true {
+        for seed in 0u64..16 {
+            let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
+            std.sim.CutSweepTarget.setup()?
+            let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: cut, before: false })?
+            let finished = (try std.sim.CutSweepTarget.run()).is_ok()
+            if finished && std.sim.Disk.run(std.sim.SimOp.CutState)? is .Cut { hit: false, .. } { return .Ok(cut / 4) }
+            let _ = std.sim.Disk.run(std.sim.SimOp.CutCrash { seed })?
+            if (try std.sim.CutSweepTarget.verify()) != .Ok(true) { return .Err((cut, seed)) }
+        }
+        cut += 4
+    }
+    .Ok(cut)
+}
+
+priv fn survives(first: u64) -> bool needs { std.sim.Disk, std.sim.CutSweepTarget, std.sys.Clock.TestControl } fails { std.sys.IoError } {
+    std.sys.Clock.Test.advance(NOON)
+    let end = sweep(first)?
+    assert end.err() == .None
+    (end.ok() ?? 0) > 30
+}
+
+test "a backup survives a power cut after any write: 1, 5, 9 and so on" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, Night() } { assert survives(1)? }
+}
+
+test "a backup survives a power cut after any write: 2, 6, 10 and so on" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, Night() } { assert survives(2)? }
+}
+
+test "a backup survives a power cut after any write: 3, 7, 11 and so on" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, Night() } { assert survives(3)? }
+}
+
+test "a backup survives a power cut after any write: 4, 8, 12 and so on" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, Night() } { assert survives(4)? }
+}

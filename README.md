@@ -35,7 +35,7 @@ Run it twice: the second run prints the receipt without charging again.
 Add this to `package.blood`, then run `blood pkg lock`:
 
 ```blood
-deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.4.0", path: "lib" }, caps: [.Fs, .Clock, .Random] }]
+deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.5.0", path: "lib" }, caps: [.Fs, .Clock, .Random] }]
 grants: [Grant { via: ["strigoi", "kv"], caps: [.Fs] }]
 ```
 
@@ -112,6 +112,8 @@ let page = strigoi.haunt(mut l, "fetch", strigoi.Haunting { tries: 5 }) { => try
 
 Tries are counted on disk before they run, so a process that crashes on every try runs out too. When the last one fails you get its error, and later lives halt as `Spent` without trying. Like `.Retry`, use it only for work that is safe to repeat.
 
+A job that is started every night shouldn't stay stuck because of one long outage. `every_life: true` counts anew each time the run is started. The last error then isn't final, so don't go on with another step after it: let the run end, and start it again later. Nothing stops a process that crashes on every try, except whoever restarts it.
+
 ## Omens
 
 An omen is a step that only someone outside can finish, such as an operator who has to approve something:
@@ -120,7 +122,7 @@ An omen is a step that only someone outside can finish, such as an operator who 
 if !strigoi.omen<bool>(mut l, "approval", "Send 50 kW to the battery?")? { return call_off(mut l)? }
 ```
 
-Until there is an answer, it halts as `Awaiting`. Let that end the process: nobody can answer while it holds the journal. Then someone runs `tend answer journal approval true --run ID`, or your own program calls `l.answer("approval", true)`, and the next life goes on from there. An answer can't be changed, because the run may have acted on it.
+Until there is an answer, it halts as `Awaiting`. Let that end the process: nobody can answer while it holds the journal. Then someone runs `tend answer journal approval true --run ID`, or your own program calls `l.answer("approval", true)`, and the next life goes on from there. `l.question(name)` is the text to show them. An answer can't be changed, because the run may have acted on it.
 
 `omen_until` also takes a deadline and a default. Once the deadline has passed, the default becomes the answer. Nothing wakes the run by itself, so start it again after the deadline. A late answer counts until then.
 
@@ -160,6 +162,32 @@ It returns false for a run that already went past this place, and true for any o
 `l.amen()` says that a run is finished. Say it last: after it, a new step halts as `Finished`. Then `c.autumn(older)`, or `tend autumn journal 30`, buries every run that said amen or was all undone more than that long ago.
 
 A run that didn't say so is left alone, even if all its steps are done, since it may have been interrupted before the next one. That includes runs from before 0.4. A buried run's id starts over, so keep runs for longer than anything might start them again.
+
+## Restless runs
+
+A program that starts now and then, such as a nightly job, should first go on with what it didn't finish. A crypt knows which runs those are:
+
+```blood
+priv fn night(dir: str, today: str) needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt } {
+    let runs: Vec<str> = {
+        let c = strigoi.Crypt.open(dir)?
+        defer strigoi.Crypt.seal(move c)?
+        let open = c.restless()?
+        if c.fate(today)? is .None { open.push(today.clone()) }
+        open
+    }
+    for run in runs { work(dir, run)? }
+}
+
+priv fn work(dir: str, run: str) needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt } {
+    let l = strigoi.rise(dir, run)?
+    defer strigoi.Life.rest(move l)?
+    let _ = strigoi.step(mut l, "copy", .Retry) { => true }?
+    l.amen()?
+}
+```
+
+`restless` lists the runs that neither said amen nor are all undone. `fate` tells how one run stands, and is `.None` for an id that was never used. Seal the crypt before you `rise`, since both lock the journal.
 
 ## Undoing a run
 
@@ -269,11 +297,15 @@ Tools for the person sorting it out:
 
 **Branch only on recorded results.** Each life must reach the same steps in the same order. If you catch an error and run a fallback step, the next life may not hit that error, takes the other path and halts as `Diverged`. Return the outcome from the step as a value, then branch on it. Adding steps at the end is fine; renaming, inserting or removing recorded ones isn't, unless you ask [`molt`](#molting).
 
+**Sync the files a step makes.** The journal only remembers that the step is done. If its file wasn't on disk yet when the power failed, the next life looks for something that isn't there. `std.sys.Fs.write` syncs the file and its name. After `rename` or `make_dir_all`, sync the directory above with `sync_dir_os`. [`ossuary/files.blood`](ossuary/files.blood) does both.
+
+**Record what a run was asked to do.** Settings can change between two lives. Make them the result of the first step, and use only that from there on.
+
 **Close the life on every path.** `Life` is linear, so the compiler insists. `defer strigoi.Life.rest(move l)?` right after `rise` covers it.
 
 ### Waiting under a watchdog
 
-**`sleep_until`, `haunt` and `vigil` sleep without a sign of life.** If something kills your process when it is silent for too long, as [draculea](https://github.com/aoprisan/draculea), a systemd watchdog or a liveness probe does, it kills a healthy one in the middle of the wait. The next life waits on and is killed too, until the deadline passes or the watchdog gives up. In `haunt` every life uses up at least one more try.
+**`sleep_until`, `haunt` and `vigil` sleep without a sign of life.** If something kills your process when it is silent for too long, as [draculea](https://github.com/aoprisan/draculea), a systemd watchdog or a liveness probe does, it kills a healthy one in the middle of the wait. The next life waits on and is killed too, until the deadline passes or the watchdog gives up. In `haunt` every life uses up at least one more try. With `every_life` the tries never run out, so only the watchdog ends it.
 
 - **Wait for hours outside the process.** An [omen](#omens) with a deadline halts at once. Rest the life, give your signs of life, and rise again when there is an answer or the deadline has passed.
 - **For short waits, pass a clock that gives the signs.** All three sleep only through `std.sys.Clock`, so a layer of your own hears every wait and can cut it into slices. For draculea there is a [recipe](https://github.com/aoprisan/draculea/blob/main/docs/library.md#wait-longer-than-silence) with such a clock.
@@ -293,7 +325,7 @@ A step's own work is yours: if it takes long, give the signs from in there.
 - The chronicle's times come from the wall clock too, so they are only as right as that is.
 - Keys from `l.key` use Blood's unaudited SHA-256. They are for spotting repeats, not for security.
 - The journal format can change in any version before 1.0.
-- 0.4 opens journals written by any earlier version. Steps recorded before 0.4 have no times.
+- 0.5 opens journals written by any earlier version. Steps recorded before 0.4 have no times.
 - Don't go back to an older version with a journal that a later one has opened. Before 0.4, strigoi doesn't know that a run was given up and would carry on with it. 0.1 doesn't record how much was acknowledged, so the later version could cut off results after a torn write.
 
 ## Development
@@ -303,8 +335,39 @@ blood pkg fetch        # once, after cloning
 just check test lint
 just demo
 just hunt
+just bury-alive
+just harrow
 ```
 
 `just demo` runs a simulated flex activation (reserve, get approval, send setpoint, wait for ack, confirm, settle), kills it twice with SIGKILL and shows what each restart skips and what is in doubt. Then it does it again with an operator who refuses (no answer in 15 minutes would count as no), and kills it while it cancels the reservation. The code is in [`demo/flex.blood`](demo/flex.blood).
 
 `just hunt` kills a coven of five actors up to 20 times with SIGKILL while they pass coins around, then checks that every coin is still there. The code is in [`coven/coven.blood`](coven/coven.blood).
+
+`just harrow` kills a run of 40 steps with SIGKILL at random moments, about 600 times by default. The steps leave marks in a file, and a script counts them: no `.Once` step may have run twice, and no step may have returned two different results. `just harrow 10000` goes on for longer.
+
+`just bury-alive` does the same to the backup job below, and checks after every kill that each stored backup matches its checksum and that nothing was deleted without a yes.
+
+## The ossuary
+
+A small but complete job built on strigoi: a nightly backup. It packs a directory into a tar file, uploads it in parts, reads it back to check it, and only then shows it under its name. If there are more backups than you want to keep, it asks before it deletes the oldest.
+
+```console
+$ blood build ossuary.main -o ossuary-bin
+$ ./ossuary-bin keep ~/notes /mnt/backups ~/.ossuary --copies 7
+2026-12-29: starting
+  pack /home/ana/notes
+  upload part 1 of 1
+  check
+2026-12-29: the backup is safe. Delete 2026-12-22?
+  ossuary answer /home/ana/.ossuary 2026-12-29 yes|no
+$ ./ossuary-bin restore /mnt/backups 2026-12-29 ~/restored
+2026-12-29: 212 files restored to /home/ana/restored
+```
+
+Start it from cron as often as you like: it goes on with whatever was interrupted, and makes one backup a day (in UTC). A question that nobody answers within 20 hours counts as no, and the next night asks again.
+
+- **It is an example, not a backup tool to rely on.** The storage service is simulated by a folder, and backups aren't encrypted.
+- It keeps contents, names, modes, times and symbolic links. It doesn't keep owners, extended attributes or hard links, which become separate files. It leaves out sockets, pipes and devices with a warning, and refuses names that aren't UTF-8.
+- A file that changes while it is read may be a mix of old and new. You get a warning.
+
+The job is in [`ossuary/backup.blood`](ossuary/backup.blood).

@@ -1,0 +1,106 @@
+/// Back up a directory every night, and carry on after a crash
+namespace ossuary
+
+@derive(cli.Command)
+@cli.Command(name: "ossuary", version: "0.5.0")
+priv enum Cli {
+    /// Go on with unfinished backups, then make today's
+    Keep {
+        @cli.Command(positional: true, help: "The directory to back up")
+        src: str,
+        @cli.Command(positional: true, help: "The folder that stands in for a storage service")
+        store: str,
+        @cli.Command(positional: true, help: "Where to keep the journal and the archive under way")
+        work: str,
+        @cli.Command(help: "How many backups to keep", default: "7")
+        copies: u64,
+        @cli.Command(help: "How many bytes to upload at a time", default: "8388608")
+        part: u64,
+    }
+    /// Say whether old backups may be deleted
+    Answer {
+        @cli.Command(positional: true, help: "The same as for keep")
+        work: str,
+        @cli.Command(positional: true, help: "The backup that asks")
+        run: str,
+        @cli.Command(positional: true, help: "yes or no")
+        answer: str,
+    }
+    /// List the backups
+    List {
+        @cli.Command(positional: true, help: "The folder with the backups")
+        store: str,
+    }
+    /// Check a backup and unpack it into a new directory
+    Restore {
+        @cli.Command(positional: true, help: "The folder with the backups")
+        store: str,
+        @cli.Command(positional: true, help: "The backup")
+        name: str,
+        @cli.Command(positional: true, help: "Where to unpack it: missing or empty")
+        dest: str,
+    }
+}
+
+/// A backup inside its own source would grow with every night.
+priv fn apart(src: str, other: str) needs { std.sys.Fs } fails { Fault } {
+    let (a, b) = try { (std.sys.Fs.resolve(src)?, std.sys.Fs.resolve(other)?) } catch { e => fail trouble("looking up the directories", e) }
+    if std.path.is_under_in(std.path.host_flavor(), b, a) { fail Fault { msg: "$other is inside $src" } }
+}
+
+priv fn work(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { strigoi.Halt, Fault } {
+    match c {
+        .Keep { src, store, work, copies, part } => {
+            apart(src, store)?
+            apart(src, work)?
+            let copies = Copies.check(copies) ?? { fail Fault { msg: "--copies must be from 1 to 10000" } }
+            let part = PartSize.check(part) ?? { fail Fault { msg: "--part must be from 1 byte to 1 GiB" } }
+            let good = provide { Vault.Folder(store.clone()) } { nightly(Order { src: src.clone(), work: work.clone(), copies, part })? }
+            if !good { return 1 }
+        }
+        .Answer { work, run, answer: said } => {
+            if said != "yes" && said != "no" { fail Fault { msg: "answer yes or no" } }
+            answer(work, run, said == "yes")?
+            say("$run: $said. The next 'keep' acts on it")
+        }
+        .List { store } => {
+            let all = provide { Vault.Folder(store.clone()) } { Vault.list()? }
+            for key in all { print(key)? }
+        }
+        .Restore { store, name, dest } => {
+            let n = provide { Vault.Folder(store.clone()) } { restore(name, dest)? }
+            say("$name: $n files restored to $dest")
+        }
+    }
+    0
+}
+
+priv fn print(line: str) needs { std.sys.Stdio } fails { Fault } {
+    std.sys.Stdio.write_out("$line\n") catch { std.sys.IoError { .. } => fail Fault { msg: "writing output" } }
+}
+
+priv fn explain(h: strigoi.Halt) -> str {
+    match h {
+        .Store(.Locked) => "another one is at work"
+        .Unknown(_) => "that backup asks nothing"
+        .Finished(_) => "that question is closed"
+        _ => "$h"
+    }
+}
+
+/// Runs a command. Every way it can fail becomes one line to print.
+priv fn serve(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Fault } {
+    try { work(c)? } catch {
+        Fault { msg } => fail Fault { msg }
+        h => fail Fault { msg: explain(h) }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        try { serve(cli.parse<Cli>(std.os.args())?)? } catch {
+            Fault { msg } => { say("ossuary: $msg"); 1 }
+            u => cli.report(u)
+        }
+    }
+}

@@ -23,3 +23,5 @@ jobs:
       # These kill real processes with SIGKILL.
       - run: just demo
       - run: just hunt
+      - run: just bury-alive
+      - run: just harrow

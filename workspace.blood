@@ -1,4 +1,4 @@
 Workspace {
-    members: ["lib", "demo", "sexton", "coven"]
+    members: ["lib", "demo", "sexton", "coven", "ossuary", "harrow"]
     toolchain: "0.0.25"
 }

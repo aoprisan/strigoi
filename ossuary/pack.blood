@@ -1,0 +1,242 @@
+// Packs a directory into an ordinary tar file, and unpacks one again.
+namespace ossuary
+
+/// What went into an archive.
+@derive(Eq, Show, std.Json)
+pub struct Packed {
+    pub files: u64
+    pub bytes: u64
+    pub sha: str
+    /// Things that were left out or changed while they were read.
+    pub warnings: u64
+}
+
+priv struct Packer {
+    priv tar: tar.Writer
+    priv hash: std.crypto.Sha256
+    priv out: Vec<u8>
+    priv files: u64
+    priv warnings: u64
+}
+
+/// The names come from a real directory, so they are written as they are.
+priv fn tar_options() -> tar.Options { tar.Options { validate_paths: false, allow_backslash: true, fold_ascii_case: false } }
+
+/// Packs everything under `src` into `to`. The whole file is on disk when this returns.
+priv fn pack(src: str, to: str) -> Packed needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    let half = "$to.half"
+    let fd = try { open_private(half)? } catch { e => fail trouble("writing the archive", e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let p = Packer { tar: tar.Writer.with_options(tar_options()), hash: std.crypto.Sha256.new(), out: [], files: 0, warnings: 0 }
+    pack_dir(mut p, fd, src, "")?
+    let Packer { tar: w, hash, out, files, warnings } = move p
+    let bytes = 0u64
+    tar.Writer.finish(move w, mut out) catch { e => fail Fault { msg: "packing: $e" } }
+    hash.update(out)
+    try {
+        std.sys.Fs.write_all(fd, out)?
+        std.sys.Fs.sync(fd, .Stable)?
+        bytes = std.sys.Fs.size(fd)?
+        lasting_rename(half, to)?
+    } catch { e => fail trouble("writing the archive", e) }
+    Packed { files, bytes, sha: std.enc.hex_32(hash.finish()), warnings }
+}
+
+priv fn warn(mut p: Packer, line: str) needs { std.sys.Stdio } {
+    p.warnings += 1
+    std.sys.Stdio.eprintln("  warning: $line")
+}
+
+priv fn flush(mut p: Packer, fd: std.os.Fd) needs { std.sys.Fs } fails { Fault } {
+    p.hash.update(p.out)
+    try { std.sys.Fs.write_all(fd, p.out)? } catch { e => fail trouble("writing the archive", e) }
+    p.out.clear()
+}
+
+/// `inside` is the directory's name in the archive, with a slash at the end, or empty for `src` itself.
+priv fn pack_dir(mut p: Packer, fd: std.os.Fd, dir: str, inside: str) needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    let list = try { std.sys.Fs.list_lossless(dir)? } catch { e => fail trouble("reading", e) }
+    // A backup that quietly leaves files out is worse than none.
+    if !list.invalid.is_empty() { fail Fault { msg: "$dir has a file whose name isn't UTF-8, which this can't back up" } }
+    let names: Vec<str> = []
+    for e in list.entries { names.push(e.name.clone()) }
+    names.sort()
+    for name in names {
+        let path = std.path.join(dir, name)
+        let stat = std.sys.Fs.lstat(path) catch {
+            // It was deleted a moment ago.
+            std.sys.IoError { kind: .NotFound, .. } => continue
+            std.sys.IoError { kind, .. } => fail Fault { msg: "reading $path: ${kind.message()}" }
+        }
+        let h = header(stat, "$inside$name")
+        match stat.kind {
+            .File => pack_file(mut p, fd, path, move h)?
+            .Dir => {
+                h.kind = .Directory
+                add_header(mut p, h)?
+                pack_dir(mut p, fd, path, "$inside$name/")?
+            }
+            .Symlink => {
+                h.kind = .Symlink
+                h.link = try { std.sys.Fs.read_link(path)? } catch { e => fail trouble("reading", e) }
+                add_header(mut p, h)?
+                p.files += 1
+            }
+            .Other => warn(mut p, "$path is a socket, pipe or device: left out")
+        }
+    }
+}
+
+priv fn header(stat: std.sys.Stat, path: str) -> tar.Header {
+    let ns = stat.modified.ns
+    // Rounded down, also before 1970.
+    let part = ((ns % 1_000_000_000) + 1_000_000_000) % 1_000_000_000
+    let h = tar.Header.file(path, 0)
+    // A simulated disk has no modes.
+    h.mode = if stat.mode == 0 { if stat.kind == .Dir { 0o755u32 } else { 0o644u32 } } else { stat.mode.to_u32() & 0o7777u32 }
+    h.mtime = (ns - part) / 1_000_000_000
+    h.mtime_nsec = part.to_u32()
+    h
+}
+
+/// Adds something that has no contents.
+priv fn add_header(mut p: Packer, h: tar.Header) fails { Fault } {
+    p.tar.write_entry(h, [], mut p.out) catch { e => fail Fault { msg: "packing ${h.path}: $e" } }
+}
+
+priv fn pack_file(mut p: Packer, out: std.os.Fd, path: str, move h: tar.Header) needs { std.sys.Fs, std.sys.Stdio } fails { Fault } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlockNoFollow) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return
+        std.sys.IoError { kind, .. } => fail Fault { msg: "reading $path: ${kind.message()}" }
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let before = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail trouble("reading $path", e) }
+    // The size comes first in a tar file, so it has to be kept to, whatever happens to the file.
+    let left = before.len
+    h.size = left
+    p.tar.begin_entry(h, mut p.out) catch { e => fail Fault { msg: "packing $path: $e" } }
+    let buf = std.bytes.Bytes.new()
+    let short = false
+    while left > 0 {
+        buf.clear()
+        let want = if left < CHUNK { left } else { CHUNK }
+        let got: u64 = if short { 0 } else { try { std.sys.Fs.read_some_max(fd, mut buf, want)? } catch { e => fail trouble("reading $path", e) } }
+        if got == 0 {
+            short = true
+            buf.clear()
+            for _ in 0u64..want { buf.push_byte(0) }
+        }
+        left -= buf.len()
+        p.tar.write_data(buf.view_of(), mut p.out) catch { e => fail Fault { msg: "packing $path: $e" } }
+        flush(mut p, out)?
+    }
+    p.tar.end_entry(mut p.out) catch { e => fail Fault { msg: "packing $path: $e" } }
+    flush(mut p, out)?
+    p.files += 1
+    let after = try { std.sys.Fs.stat_fd(fd)? } catch { e => fail trouble("reading $path", e) }
+    if short || after.len != before.len || after.modified.ns != before.modified.ns {
+        warn(mut p, "$path changed while it was read, so the copy may mix old and new")
+    }
+}
+
+/// Unpacks into `dest`, which must be missing or empty. `next` hands over the archive bit by bit.
+///
+/// Links are made last, so no file can be written through one, wherever it points.
+priv fn unpack(dest: str, next: (u64, mut std.bytes.Bytes) -> Result<u64, Fault>) -> u64 needs { std.sys.Fs } fails { Fault } {
+    try { std.sys.Fs.make_dir_all(dest)? } catch { e => fail trouble("restoring", e) }
+    let there = try { std.sys.Fs.list_lossless(dest)? } catch { e => fail trouble("restoring", e) }
+    if !there.entries.is_empty() || !there.invalid.is_empty() { fail Fault { msg: "$dest isn't empty" } }
+    let r = tar.Reader.with_options(tar_options())
+    let dirs: Vec<tar.Header> = []
+    let links: Vec<tar.Header> = []
+    let files: u64 = 0
+    let buf = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while true {
+        let step = r.next() catch { e => fail Fault { msg: "the archive is damaged: $e" } }
+        match step {
+            .NeedMore | .End => {
+                buf.clear()
+                let n = next(at, mut buf)?
+                if n == 0 { break }
+                at += n
+                r.push(buf.view_of())
+            }
+            .Entry { header: h } => {
+                if !safe(h.path) { fail Fault { msg: "the archive has an unsafe name: ${h.path}" } }
+                match h.kind {
+                    .Directory => {
+                        try { std.sys.Fs.create_dir_mode(std.path.join(dest, h.path), h.mode | 0o700u32)? } catch { e => fail trouble("restoring", e) }
+                        dirs.push(h.clone())
+                    }
+                    .Regular => { unpack_file(mut r, std.path.join(dest, h.path), h, mut at, next)?; files += 1 }
+                    .Symlink => links.push(h.clone())
+                    .Hardlink => fail Fault { msg: "${h.path}: this doesn't write hard links, so it can't be one of its archives" }
+                }
+            }
+            .EntryEnd => {}
+            .Data { .. } => fail Fault { msg: "the archive is damaged: contents without a file" }
+        }
+    }
+    r.expect_end() catch { e => fail Fault { msg: "the archive is damaged: $e" } }
+    for h in links {
+        let path = std.path.join(dest, h.path)
+        try {
+            std.sys.Fs.symlink(h.link, path)?
+            std.sys.Fs.set_times_nofollow(path, .At { value: time_of(h) }, .At { value: time_of(h) })?
+        } catch { e => fail trouble("restoring", e) }
+        files += 1
+    }
+    // The innermost first, since a directory may not let anyone in once it has its mode.
+    let i = dirs.len()
+    while i > 0 {
+        i -= 1
+        let h = dirs[i].clone()
+        let path = std.path.join(dest, h.path)
+        try {
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            dress(fd, path, h)?
+        } catch { e => fail trouble("restoring", e) }
+    }
+    files
+}
+
+priv fn safe(path: str) -> bool {
+    if path == "" || path.starts_with("/") || path.contains("\0") { return false }
+    for part in path.split("/") { if part == ".." { return false } }
+    true
+}
+
+priv fn unpack_file(mut r: tar.Reader, path: str, h: tar.Header, mut at: u64, next: (u64, mut std.bytes.Bytes) -> Result<u64, Fault>) needs { std.sys.Fs } fails { Fault } {
+    let fd = try { std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, 0o600u32)? } catch { e => fail trouble("restoring", e) }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    while true {
+        let step = r.next() catch { e => fail Fault { msg: "the archive is damaged: $e" } }
+        match step {
+            .Data { at: from, len } => try { std.sys.Fs.write_all(fd, r.buffer()[from..from + len])? } catch { e => fail trouble("restoring", e) }
+            .EntryEnd => break
+            .NeedMore => {
+                buf.clear()
+                let n = next(at, mut buf)?
+                if n == 0 { fail Fault { msg: "the archive ends too early" } }
+                at += n
+                r.push(buf.view_of())
+            }
+            _ => fail Fault { msg: "the archive is damaged: a file without an end" }
+        }
+    }
+    try { dress(fd, path, h)? } catch { e => fail trouble("restoring", e) }
+}
+
+/// Gives a restored file or directory its mode and time.
+priv fn dress(fd: std.os.Fd, path: str, h: tar.Header) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.set_times(path, .At { value: time_of(h) }, .At { value: time_of(h) })?
+    // A simulated disk has no modes.
+    if std.sys.Fs.native_fd(fd).is_some() { std.sys.set_file_mode(fd, h.mode)? }
+}
+
+priv fn time_of(h: tar.Header) -> std.time.Timestamp {
+    std.time.Timestamp { ns: h.mtime * 1_000_000_000 + h.mtime_nsec.to_i64() }
+}

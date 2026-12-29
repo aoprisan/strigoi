@@ -1,0 +1,221 @@
+/// A nightly backup that survives being killed: pack, upload, check, and delete old ones if someone agrees.
+namespace ossuary
+
+pub type Copies = u64 where self >= 1 && self <= 10_000
+pub type PartSize = u64 where self >= 1 && self <= 1_073_741_824
+
+/// What to back up, and how.
+@derive(Eq, Show)
+pub struct Order {
+    pub src: str
+    /// Where the journal and the archive under way are kept.
+    pub work: str
+    /// How many backups to keep. Older ones are offered for deletion.
+    pub copies: Copies
+    pub part: PartSize = 8_388_608
+}
+
+/// The order as a run recorded it. Later lives go by this, whatever they are started with.
+@derive(Eq, Show, std.Json)
+priv struct Plan { priv src: str, priv copies: u64, priv part: u64 }
+
+/// How a run stands when it stops.
+@derive(Eq, Show)
+pub enum End {
+    Finished
+    /// The backup is safe, and this question is open.
+    Asked(str)
+    /// The copy couldn't be completed or wasn't right, so it was removed.
+    GivenUp
+}
+
+/// Old enough to forget. Runs are named after days, which don't come back.
+const REMEMBER_DAYS: i64 = 30
+/// Less than a day, so that a question is closed when the next night asks again.
+const ANSWER_HOURS: i64 = 20
+/// If the vault stays away, the run stays open, and the next start goes on from there.
+const PATIENCE: strigoi.Haunting = strigoi.Haunting { tries: 3, every_life: true }
+
+priv fn journal_of(work: str) -> str { std.path.join(work, "journal") }
+priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
+
+/// Goes on with every backup that isn't finished, then makes today's if there is none yet. It is safe
+/// to start this again at any time. Returns false if something needs another try.
+pub fn nightly(o: Order) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Vault } fails { strigoi.Halt, Fault } {
+    try { lasting_dir(o.work)? } catch { e => fail trouble("preparing", e) }
+    let good = true
+    let open = with_crypt(o.work) { c => c.restless()? }?
+    for run in open {
+        say("$run: going on")
+        // One night's trouble shouldn't cost the next night its backup.
+        let end = try { attempt(o, run)? } catch {
+            Fault { msg } => { say("  stopped: $msg"); good = false; continue }
+            strigoi.Halt.Store(e) => fail strigoi.Halt.Store(e)
+            h => { say("  stopped: $h"); good = false; continue }
+        }
+        report(o, run, end)
+    }
+    let day = std.time.format_date(std.time.utc(std.sys.Clock.wall()).date)
+    // A backup that was given up gets one more try under another name.
+    for n in 1u64..100 {
+        let run = if n == 1 { "$day" } else { "$day.$n" }
+        let stands = with_crypt(o.work) { c => c.fate(run)? }?
+        match stands {
+            .None => {}
+            .Some(.Undone) => continue
+            .Some(.Finished) => { say("$run: made already"); break }
+            // It was gone on with just now, and has said how it stands.
+            .Some(_) => break
+        }
+        say("$run: starting")
+        let end = attempt(o, run)?
+        report(o, run, end)
+        if end != .GivenUp { break }
+        if n > 1 { return false }
+    }
+    let _ = with_crypt(o.work) { c => c.autumn(std.time.seconds(REMEMBER_DAYS * 86_400))? }?
+    good
+}
+
+/// Looks after the journal as a whole. No run can be open meanwhile.
+priv fn with_crypt<T>(work: str, use: (mut strigoi.Crypt) -> T fails E) -> T needs { std.sys.Fs } fails { strigoi.Halt, E } {
+    let c = strigoi.Crypt.open(journal_of(work))?
+    defer strigoi.Crypt.seal(move c)?
+    use(mut c)?
+}
+
+priv fn report(o: Order, run: str, end: End) needs { std.sys.Stdio } {
+    match end {
+        .Finished => say("$run: finished")
+        .GivenUp => say("$run: given up, and what was uploaded removed")
+        .Asked(q) => {
+            say("$run: the backup is safe. $q")
+            say("  ossuary answer ${o.work} $run yes|no")
+        }
+    }
+}
+
+/// One life of one backup.
+pub fn attempt(o: Order, run: str) -> End needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Vault } fails { strigoi.Halt, Fault } {
+    let l = strigoi.rise(journal_of(o.work), run)?
+    defer strigoi.Life.rest(move l)?
+    try { back_up(mut l, o, run)? } catch {
+        strigoi.Halt.Awaiting(name) => {
+            let asked = l.question(name)? ?? { fail strigoi.Halt.Awaiting(name.clone()) }
+            .Asked(asked)
+        }
+        _ => ?
+    }
+}
+
+priv fn back_up(mut l: strigoi.Life, o: Order, run: str) -> End needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Vault } fails { strigoi.Halt, Fault } {
+    let archive = std.path.join(o.work, "$run.tar")
+    let plan = strigoi.step(mut l, "plan", .Retry) { => Plan { src: o.src.clone(), copies: o.copies, part: o.part } }?
+
+    // From here on the source doesn't matter. Only this archive does.
+    let packed = strigoi.step(mut l, "pack", .Retry) { =>
+        say("  pack ${plan.src}")
+        pack(plan.src, archive)?
+    }?
+
+    let parts = (packed.bytes + plan.part - 1) / plan.part
+    for n in 1u64..=parts {
+        let sent = persist(mut l, "part $n") { =>
+            say("  upload part $n of $parts")
+            try send_part(archive, run, packed.bytes, plan.part, n)
+        }?
+        if !sent { return give_up(mut l, archive, run)? }
+    }
+    let joined = persist(mut l, "join") { => try Vault.join(run, parts) }?
+    if !joined { return give_up(mut l, archive, run)? }
+
+    // What counts is what can be read back.
+    let right = persist(mut l, "check") { => try {
+        say("  check")
+        let (bytes, sha) = hash_all() { at, buf => Vault.read(run, at, mut buf)? }?
+        bytes == packed.bytes && sha == packed.sha
+    } }?
+    if !right { return give_up(mut l, archive, run)? }
+    let _ = persist(mut l, "publish") { => try { Vault.publish(run, packed.sha)?; true } }?
+    strigoi.step(mut l, "tidy", .Retry) { => remove_archive(archive)?; true }?
+
+    let old = persist(mut l, "old ones") { => try { too_many(Vault.list()?, plan.copies) } }?
+    if !old.is_empty() && may_delete(mut l, old)? {
+        for key in old {
+            let _ = persist(mut l, "delete $key") { => try {
+                say("  delete $key")
+                Vault.remove(key)?
+                true
+            } }?
+        }
+    }
+    l.amen()?
+    .Finished
+}
+
+priv fn may_delete(mut l: strigoi.Life, old: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt } {
+    let until = std.time.Timestamp { ns: std.sys.Clock.wall().ns + std.time.seconds(ANSWER_HOURS * 3_600).ns }
+    strigoi.omen_until<bool>(mut l, "delete old ones", "Delete ${std.text.join(old, ", ")}?", until, false)?
+}
+
+/// All but the newest `copies`. The names are dates, so they sort by age.
+priv fn too_many(all: Vec<str>, copies: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in all { if out.len() + copies < all.len() { out.push(key.clone()) } }
+    out
+}
+
+/// False if the archive isn't what was packed any more, which no further try would mend.
+priv fn send_part(archive: str, run: str, bytes: u64, size: u64, n: u64) -> bool needs { std.sys.Fs, Vault } fails { Fault } {
+    let at = (n - 1) * size
+    let len = if bytes - at < size { bytes - at } else { size }
+    let whole = try {
+        if !std.sys.Fs.exists(archive)? { return false }
+        let fd = std.sys.Fs.open(archive, .Read)?
+        defer std.sys.Fs.close_quiet(move fd)
+        if std.sys.Fs.size(fd)? != bytes { return false }
+        std.sys.Fs.read_exact_at(fd, at, len)?
+    } catch { e => fail trouble("reading the archive", e) }
+    Vault.put(run, n, whole)?
+    true
+}
+
+/// Undoes the upload. The next attempt needs a run of its own.
+priv fn give_up(mut l: strigoi.Life, archive: str, run: str) -> End needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Vault } fails { strigoi.Halt, Fault } {
+    say("  the copy isn't right, so it goes")
+    strigoi.unwind(mut l) { l, name =>
+        if name == "part 1" {
+            strigoi.undo(mut l, name, .Retry) { _sent: bool => Vault.drop(run)? }?
+        } else if name == "pack" {
+            strigoi.undo(mut l, name, .Retry) { _p: Packed => remove_archive(archive)? }?
+        }
+        // Dropping the upload covers the other parts, and nothing else leaves a trace.
+        true
+    }?
+    .GivenUp
+}
+
+priv fn remove_archive(path: str) needs { std.sys.Fs } fails { Fault } {
+    try { if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? } } catch { e => fail trouble("removing the archive", e) }
+}
+
+/// A step that is tried a few times whenever the job is started.
+priv fn persist<T: std.Json>(mut l: strigoi.Life, name: str, op: () -> Result<T, Fault>) -> T needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt, Fault } {
+    let end = strigoi.haunt(mut l, name, PATIENCE, op)?
+    end?
+}
+
+/// Answers the question of `run`.
+pub fn answer(work: str, run: str, yes: bool) needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt } {
+    let l = strigoi.rise(journal_of(work), run)?
+    defer strigoi.Life.rest(move l)?
+    l.answer("delete old ones", yes)?
+}
+
+/// Checks a backup against its checksum, then unpacks it into `dest`. Returns the number of files.
+pub fn restore(key: str, dest: str) -> u64 needs { std.sys.Fs, Vault } fails { Fault } {
+    let want = Vault.sha(key)?
+    let (_, sha) = hash_all() { at, buf => Vault.read(key, at, mut buf)? }?
+    if sha != want { fail Fault { msg: "$key is damaged: its checksum is $sha, not $want" } }
+    unpack(dest) { at, buf => try Vault.read(key, at, mut buf) }?
+}

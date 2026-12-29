@@ -29,3 +29,21 @@ hunt:
     trap 'rm -rf "${out:?}"' EXIT
     blood build coven.main -o "$out/coven"
     coven/hunt.sh "$out/coven"
+
+# Kill backups of a throwaway directory at random moments, then restore each one and compare.
+bury-alive KILLS="400":
+    #!/usr/bin/env sh
+    set -eu
+    out=$(mktemp -d)
+    trap 'rm -rf "${out:?}"' EXIT
+    blood build ossuary.main -o "$out/ossuary"
+    ossuary/kill.sh "$out/ossuary" {{KILLS}}
+
+# Kill a run of 40 steps at random moments, and count what its steps really did.
+harrow KILLS="1000":
+    #!/usr/bin/env sh
+    set -eu
+    out=$(mktemp -d)
+    trap 'rm -rf "${out:?}"' EXIT
+    blood build harrow.main -o "$out/harrow"
+    harrow/harrow.sh "$out/harrow" {{KILLS}}

@@ -344,8 +344,55 @@ test "haunt gives up for good, until it is cleared" {
         assert World.sends() == 2
         assert haunted(3, 100)? == .Err(.TimedOut)
         assert World.sends() == 3
+        assert (try haunted(3, 100)) == .Err(.Spent("fetch"))
         clear("fetch")?
         assert haunted(2, 4)? == .Ok(5)
+    }
+}
+
+priv fn haunted_anew(good_after: u64) -> Result<u64, Outage> needs { std.sys.Fs, std.sys.Clock, World } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    haunt(mut l, "fetch", Haunting { tries: 2, every_life: true }) { => try fetch(good_after) }?
+}
+
+test "haunt can start counting anew in every life" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        for n in 1u64..=3 {
+            assert haunted_anew(7)? == .Err(.TimedOut)
+            assert World.sends() == n * 2
+        }
+        assert haunted_anew(7)? == .Ok(8)
+        assert haunted_anew(7)? == .Ok(8)
+        assert World.sends() == 8
+        let l = rise("/journal", "run")?
+        defer Life.rest(move l)?
+        // The chronicle still has them all.
+        assert l.chronicle()?[0].tries == 8
+    }
+}
+
+test "every_life lets a spent haunting go on, but not the other way round" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        assert haunted(2, 100)? == .Err(.TimedOut)
+        assert haunted_anew(100)? == .Err(.TimedOut)
+        assert (try haunted(4, 100)) == .Err(.Spent("fetch"))
+        assert haunted(5, 100)? == .Err(.TimedOut)
+        assert World.sends() == 5
+    }
+}
+
+test "question is there only while an omen waits" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        let l = rise("/journal", "run")?
+        defer Life.rest(move l)?
+        let _ = step(mut l, "a", .Once) { => 1u64 }?
+        let halted = try child(mut l, "kid") { l => omen<bool>(mut l, "ok", "Go on?")? }
+        assert halted == .Err(.Awaiting("kid/ok"))
+        assert l.question("kid/ok")? == .Some("Go on?")
+        assert l.question("a")? == .None && l.question("ok")? == .None
+        l.answer("kid/ok", true)?
+        assert l.question("kid/ok")? == .None
     }
 }
 
