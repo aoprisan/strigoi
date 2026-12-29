@@ -5,7 +5,7 @@ priv enum Outage { TimedOut }
 
 /// The outside service. It lives beside the simulated disk, not on it, so a crash can't undo what
 /// was sent. `returned` counts the times the caller got its result back from the step.
-priv service World {
+priv shareable service World {
     fn reset()
     fn send()
     fn sends() -> u64
