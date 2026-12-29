@@ -1,0 +1,63 @@
+// Small helpers over `std.sys.Fs`: every failure becomes a line to print, and what a step makes is
+// on disk before the step returns.
+namespace ossuary
+
+/// What went wrong, ready to print.
+@derive(Eq, Show)
+pub struct Fault { pub msg: str }
+
+/// How much is read at a time.
+const CHUNK: u64 = 1_048_576
+
+/// Says what was being done when the disk refused.
+priv fn trouble(what: str, e: std.sys.IoError) -> Fault {
+    Fault { msg: "$what: ${if e.path == "" { "" } else { "${e.path}: " }}${e.kind.message()}" }
+}
+
+/// Makes a directory and those above it. Their names are on disk afterwards, so nothing that is
+/// stored in them later can vanish along with them.
+priv fn lasting_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if std.sys.Fs.exists(path)? { return }
+    let above = above_of(path)
+    if above != path { lasting_dir(above)? }
+    std.sys.Fs.make_dir_all(path)?
+    sync_dir(above)?
+}
+
+priv fn above_of(path: str) -> str {
+    match (try std.path.parent(path)) {
+        .Ok(p) if p != "" => p
+        .Ok(_) => "."
+        .Err(_) => if path.starts_with("/") { "/" } else { "." }
+    }
+}
+
+priv fn sync_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))?
+}
+
+/// Renames within one directory, or between two that both exist, so that it lasts.
+priv fn lasting_rename(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.rename(from, to)?
+    sync_dir(above_of(to))?
+}
+
+/// Opens a file for writing that nobody else can read. It replaces what a killed process left there.
+priv fn open_private(path: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Truncate, 0o600u32)?
+}
+
+/// The SHA-256 of what `next` hands over until it adds nothing more.
+priv fn hash_all(next: (u64, mut std.bytes.Bytes) -> u64 fails E) -> (u64, str) fails E {
+    let h = std.crypto.Sha256.new()
+    let buf = std.bytes.Bytes.new()
+    let at: u64 = 0
+    while true {
+        buf.clear()
+        let n = next(at, mut buf)?
+        if n == 0 { break }
+        h.update(buf.view_of())
+        at += n
+    }
+    (at, std.enc.hex_32(h.finish()))
+}

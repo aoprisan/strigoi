@@ -356,3 +356,23 @@ test "children survive a power cut at any write" {
         assert sweep.passed()
     }
 }
+
+test "restless lists the runs that aren't over, and fate tells how one stands" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        for run in ["cut off", "finished", "given up", "undone"] {
+            let l = rise("/j", run)?
+            defer Life.rest(move l)?
+            let _ = step(mut l, "a", .Once) { => 1u64 }?
+            if run == "finished" { l.amen()? }
+            if run == "given up" { let _ = try unwind(mut l) { _l, _name => false } }
+            if run == "undone" { unwind(mut l) { _l, _name => true }? }
+        }
+        let c = Crypt.open("/j")?
+        defer Crypt.seal(move c)?
+        assert c.restless()? == ["cut off", "given up"]
+        assert c.fate("cut off")? == .Some(.Open) && c.fate("given up")? == .Some(.Abandoned)
+        assert c.fate("finished")? == .Some(.Finished) && c.fate("undone")? == .Some(.Undone)
+        // Looking doesn't start a run, and an id that begins the same is another run.
+        assert c.fate("cut")? == .None && c.fate("cut")? == .None
+    }
+}

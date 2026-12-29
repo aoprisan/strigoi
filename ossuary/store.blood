@@ -1,0 +1,91 @@
+// Where backups go. The only one here is a folder that stands in for a storage service.
+namespace ossuary
+
+/// A place for backups, with the usual operations of a storage service. Every one may be repeated:
+/// that is what lets the job use `.Retry` steps throughout.
+pub service Vault {
+    /// Stores part `number` of `key`, over an earlier try.
+    fn put(key: str, number: u64, bytes: Vec<u8>) fails { Fault }
+    /// Joins the parts 1 to `parts` out of sight. False if one of them isn't there.
+    fn join(key: str, parts: u64) -> bool fails { Fault }
+    /// Shows a joined backup under its name, along with its SHA-256.
+    fn publish(key: str, sha: str) fails { Fault }
+    /// Adds the bytes from `at` on to `into` and returns how many, 0 at the end.
+    fn read(key: str, at: u64, mut into: std.bytes.Bytes) -> u64 fails { Fault }
+    /// The SHA-256 that was published with it.
+    fn sha(key: str) -> str fails { Fault }
+    /// The published backups, the oldest first.
+    fn list() -> Vec<str> fails { Fault }
+    /// Removes a published backup, if it is there.
+    fn remove(key: str) fails { Fault }
+    /// Removes whatever was stored of a backup that isn't published.
+    fn drop(key: str) fails { Fault }
+}
+
+pub layer Vault.Folder(dir: str): Vault needs { std.sys.Fs } {
+    fn put(key: str, number: u64, bytes: Vec<u8>) fails { Fault } {
+        try {
+            lasting_dir(coming(dir, key))?
+            std.sys.Fs.write(part_path(dir, key, number), bytes)?
+        } catch { e => fail trouble("uploading", e) }
+    }
+    fn join(key: str, parts: u64) -> bool fails { Fault } {
+        try {
+            let whole = std.path.join(coming(dir, key), "whole")
+            for n in 1u64..=parts { if !std.sys.Fs.exists(part_path(dir, key, n))? { return false } }
+            let fd = open_private(whole)?
+            defer std.sys.Fs.close_quiet(move fd)
+            for n in 1u64..=parts { std.sys.Fs.write_all(fd, std.sys.Fs.read(part_path(dir, key, n))?)? }
+            std.sys.Fs.sync(fd, .Stable)?
+            sync_dir(coming(dir, key))?
+            true
+        } catch { e => fail trouble("joining the parts", e) }
+    }
+    fn publish(key: str, sha: str) fails { Fault } {
+        try {
+            let whole = std.path.join(coming(dir, key), "whole")
+            if std.sys.Fs.exists(whole)? {
+                std.sys.Fs.write("${final_path(dir, key)}.sha256", std.bytes.of_str("$sha  $key.tar\n"))?
+                lasting_rename(whole, final_path(dir, key))?
+            }
+            if !std.sys.Fs.exists(final_path(dir, key))? { fail std.sys.io(.NotFound, final_path(dir, key)) }
+            std.sys.Fs.remove_tree(coming(dir, key))?
+        } catch { e => fail trouble("publishing", e) }
+    }
+    fn read(key: str, at: u64, mut into: std.bytes.Bytes) -> u64 fails { Fault } {
+        try {
+            let shown = final_path(dir, key)
+            let path = if std.sys.Fs.exists(shown)? { shown } else { std.path.join(coming(dir, key), "whole") }
+            let fd = std.sys.Fs.open(path, .Read)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.read_at(fd, at, CHUNK, mut into)?
+        } catch { e => fail trouble("reading the backup", e) }
+    }
+    fn sha(key: str) -> str fails { Fault } {
+        let text = try { std.sys.Fs.read("${final_path(dir, key)}.sha256")? } catch { e => fail trouble("reading the checksum", e) }
+        if text.len() < 64 { fail Fault { msg: "the checksum of $key is damaged" } }
+        std.text.from_utf8(text[0..64].to_vec()) catch { _ => fail Fault { msg: "the checksum of $key is damaged" } }
+    }
+    fn list() -> Vec<str> fails { Fault } {
+        let out: Vec<str> = []
+        let there: Vec<std.sys.DirEntry> = try { if std.sys.Fs.exists(dir)? { std.sys.Fs.list(dir)? } else { [] } } catch { e => fail trouble("listing the backups", e) }
+        for e in there {
+            if e.kind == .File && e.name.ends_with(".tar") { out.push(e.name[0..e.name.len() - 4].clone()) }
+        }
+        out.sort()
+        out
+    }
+    fn remove(key: str) fails { Fault } {
+        try {
+            for path in [final_path(dir, key), "${final_path(dir, key)}.sha256"] { if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? } }
+            sync_dir(dir)?
+        } catch { e => fail trouble("deleting", e) }
+    }
+    fn drop(key: str) fails { Fault } {
+        try { std.sys.Fs.remove_tree(coming(dir, key))? } catch { e => fail trouble("deleting", e) }
+    }
+}
+
+priv fn coming(dir: str, key: str) -> str { std.path.join(std.path.join(dir, "incoming"), key) }
+priv fn part_path(dir: str, key: str, number: u64) -> str { std.path.join(coming(dir, key), "part-$number") }
+priv fn final_path(dir: str, key: str) -> str { std.path.join(dir, "$key.tar") }

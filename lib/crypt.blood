@@ -336,6 +336,25 @@ pub fn Crypt.runs(c: Crypt) -> Vec<str> needs { std.sys.Fs } fails { Halt } {
     out
 }
 
+/// How `run` stands, or `.None` if nothing is recorded under that id. Unlike [[strigoi.rise]] and
+/// [[strigoi.Life.fate]], it tells a run that never started from one that is open.
+pub fn Crypt.fate(mut c: Crypt, run: str) -> Option<Fate> needs { std.sys.Fs } fails { Halt } {
+    let root = run_root(run)
+    if scan_journal(c.night.life.db, root)?.is_empty() { return .None }
+    if c.read(key_of(root, RUN_MARK, "abandoned"))?.is_some() {
+        return .Some(if c.read(key_of(root, RUN_MARK, "undone"))?.is_some() { .Undone } else { .Abandoned })
+    }
+    .Some(if c.read(key_of(root, RUN_MARK, "finished"))?.is_some() { .Finished } else { .Open })
+}
+
+/// The runs that aren't over: neither finished with [[strigoi.Life.amen]] nor all undone. A program that
+/// starts now and then can go on with these before it begins anything new.
+pub fn Crypt.restless(mut c: Crypt) -> Vec<str> needs { std.sys.Fs } fails { Halt } {
+    let out: Vec<str> = []
+    for run in c.runs()? { if c.fate(run)? is .Some(.Open | .Abandoned) { out.push(run.clone()) } }
+    out
+}
+
 /// Forgets the ids of letters sent more than `older` ago, and returns how many. After that, sending
 /// such an id again delivers a second letter, so allow for the longest time a sender may take to
 /// repeat itself. The id of a letter that is still waiting or staked is always kept.
