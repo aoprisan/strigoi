@@ -35,7 +35,7 @@ Run it twice: the second run prints the receipt without charging again.
 Add this to `package.blood`, then run `blood pkg lock`:
 
 ```blood
-deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.5.0", path: "lib" }, caps: [.Fs, .Clock, .Random] }]
+deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.6.0", path: "lib" }, caps: [.Fs, .Clock, .Random] }]
 grants: [Grant { via: ["strigoi", "kv"], caps: [.Fs] }]
 ```
 
@@ -122,9 +122,55 @@ An omen is a step that only someone outside can finish, such as an operator who 
 if !strigoi.omen<bool>(mut l, "approval", "Send 50 kW to the battery?")? { return call_off(mut l)? }
 ```
 
-Until there is an answer, it halts as `Awaiting`. Let that end the process: nobody can answer while it holds the journal. Then someone runs `tend answer journal approval true --run ID`, or your own program calls `l.answer("approval", true)`, and the next life goes on from there. `l.question(name)` is the text to show them. An answer can't be changed, because the run may have acted on it.
+Until there is an answer, it halts as `Awaiting`. Let that end the process. Then someone runs `tend answer journal approval true --run ID`, or your own program calls `l.answer("approval", true)`, and the next life goes on from there. `l.question(name)` is the text to show them. An answer can't be changed, because the run may have acted on it. To answer while the process runs, leave an [offering](#offerings).
 
 `omen_until` also takes a deadline and a default. Once the deadline has passed, the default becomes the answer. Nothing wakes the run by itself, so start it again after the deadline. A late answer counts until then.
+
+## Offerings
+
+Only one process can open a journal, but anyone can leave something at the grave. It takes a file next to the journal, which the process that has it open picks up:
+
+```blood
+/// In the program that does the work: waits up to ten minutes for an answer, then halts as before.
+priv fn ask_and_wait(mut l: strigoi.Life) -> bool needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt } {
+    l.linger(std.time.seconds(600))
+    strigoi.omen<bool>(mut l, "approval", "Send 50 kW to the battery?")?
+}
+
+/// In another program, at any time.
+priv fn say_yes(dir: str, run: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { strigoi.Halt } {
+    if !strigoi.offer_answer(dir, run, "approval", true)? { std.sys.Stdio.eprintln("there is an answer already") }
+    strigoi.offer_letter(dir, "bell", "ring 7", "ding")?
+}
+```
+
+From a shell, `tend offer journal approval true --run ID` leaves an answer and `tend post journal bell '"ding"' --id 'ring 7'` a letter. `tend offerings journal` shows what wasn't taken yet.
+
+- **Leaving isn't answering.** When the call returns, the offering is on disk, but only the run can say whether it uses it. A second answer is refused while the first one lies there, and thrown away once the question has its answer.
+- **An answer counts only once the question was asked.** One that was left before is thrown away, since nobody could know what they agreed to.
+- **An answer of the wrong type** is set aside as `.refused`, and the question stays open.
+- **Letters are delivered once per id**, as with `send`, however often either side dies. `vigil` does it by itself; if you call `wake` yourself, call `c.collect()` first. With `c.linger(time)`, a vigil waits for more letters instead of ending when there are none.
+- A run looks once a second while it lingers, and otherwise once when it gets to the omen. A vigil that sleeps for a later letter also looks once a second, or once a minute if nobody ever left anything.
+- **Whoever may write to the directory may answer.** Offerings aren't encrypted, even if the journal is. The files can only be read by the user who left them, so both programs must run as the same user.
+- An omen inside a letter can't be answered this way.
+
+## Last will
+
+Settings can change between two lives, and then a run would go on with something else than it began with. `will` records what the run was asked to do:
+
+```blood
+priv fn deliver(dir: str, run: str, kw: u64) needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt } {
+    let l = strigoi.rise(dir, run)?
+    defer strigoi.Life.rest(move l)?
+    let kw = l.will(kw)?
+    let _ = strigoi.step(mut l, "send", .Once) { => "send $kw kW" }?
+    l.amen()?
+}
+```
+
+The first life's will counts, and later lives get that one back whatever they were given. It is on disk when `will` returns, so [`restless`](#restless-runs) lists the run even if it dies before its first step. `l.last_will<u64>()` reads it, for a program that goes on with runs it didn't start.
+
+It isn't a step, so you can add one to runs that are under way. If its type changes, old runs halt as `Corrupt("will")`. A [child](#children) has a will of its own.
 
 ## Children
 
@@ -252,7 +298,7 @@ $ ./tend chronicle journal --run activation-7
 2026-12-28T17:02:11Z  2. approval: waiting for an answer: Send 50 kW to the battery?, 12 min ago
 ```
 
-`answer` answers an [omen](#omens). `--actor NAME` in place of `--run` works on the letter that actor is stuck on. `clear`, `bury`, `autumn`, `tombs`, `stake`, `unstake`, `burn` and `forget-ids` do what the library calls of the same name do. The sexton can't check that a result has the type the step returns. If it hasn't, the next life halts with `Corrupt`, and you can settle it again.
+`answer` answers an [omen](#omens). `offer`, `post` and `offerings` are the exception to stopping the program first: they [leave something](#offerings) for it while it runs. `--actor NAME` in place of `--run` works on the letter that actor is stuck on. `clear`, `bury`, `autumn`, `tombs`, `stake`, `unstake`, `burn` and `forget-ids` do what the library calls of the same name do. The sexton can't check that a result has the type the step returns. If it hasn't, the next life halts with `Corrupt`, and you can settle it again.
 
 ## What it guarantees
 
@@ -299,16 +345,33 @@ Tools for the person sorting it out:
 
 **Sync the files a step makes.** The journal only remembers that the step is done. If its file wasn't on disk yet when the power failed, the next life looks for something that isn't there. `std.sys.Fs.write` syncs the file and its name. After `rename` or `make_dir_all`, sync the directory above with `sync_dir_os`. [`ossuary/files.blood`](ossuary/files.blood) does both.
 
-**Record what a run was asked to do.** Settings can change between two lives. Make them the result of the first step, and use only that from there on.
+**Record what a run was asked to do.** Settings can change between two lives. Pass them through [`will`](#last-will), and use only what it returns.
 
 **Close the life on every path.** `Life` is linear, so the compiler insists. `defer strigoi.Life.rest(move l)?` right after `rise` covers it.
 
 ### Waiting under a watchdog
 
-**`sleep_until`, `haunt` and `vigil` sleep without a sign of life.** If something kills your process when it is silent for too long, as [draculea](https://github.com/aoprisan/draculea), a systemd watchdog or a liveness probe does, it kills a healthy one in the middle of the wait. The next life waits on and is killed too, until the deadline passes or the watchdog gives up. In `haunt` every life uses up at least one more try. With `every_life` the tries never run out, so only the watchdog ends it.
+**`sleep_until`, `haunt`, `vigil` and an omen that lingers sleep without a sign of life.** If something kills your process when it is silent for too long, as [draculea](https://github.com/aoprisan/draculea), a systemd watchdog or a liveness probe does, it kills a healthy one in the middle of the wait. The next life waits on and is killed too, until the deadline passes or the watchdog gives up. In `haunt` every life uses up at least one more try. With `every_life` the tries never run out, so only the watchdog ends it.
 
-- **Wait for hours outside the process.** An [omen](#omens) with a deadline halts at once. Rest the life, give your signs of life, and rise again when there is an answer or the deadline has passed.
-- **For short waits, pass a clock that gives the signs.** All three sleep only through `std.sys.Clock`, so a layer of your own hears every wait and can cut it into slices. For draculea there is a [recipe](https://github.com/aoprisan/draculea/blob/main/docs/library.md#wait-longer-than-silence) with such a clock.
+**Give it a heartbeat.** Inside `strigoi.Beating(every)`, all these waits beat when they start, every so often, and when they are over:
+
+```blood
+priv fn wait_with_pulse(dir: str, until: std.time.Timestamp) needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt } {
+    provide { strigoi.Heart.File("/run/app/alive") } {
+        provide { strigoi.Beating(std.time.seconds(2)) } {
+            let l = strigoi.rise(dir, "order-1042")?
+            defer strigoi.Life.rest(move l)?
+            strigoi.sleep_until(mut l, "cool down", until)?
+        }
+    }
+}
+```
+
+- **`Heart.File(path)`** sets a file's time, for a probe that checks how old it is.
+- **For anything else, write the layer yourself.** For draculea it is one line: `layer Heart.Draculea: strigoi.Heart needs { std.sys.Stdio } { fn beat() { draculea.beat() } }`.
+- **Beat at least three times as often** as the watchdog wants to hear from you.
+- The beats come from the loop that waits, not from a thread of its own, so a process that hangs goes quiet.
+- **Wait for days outside the process.** An [omen](#omens) with a deadline halts at once. Rest the life, and rise again when there is an answer or the deadline has passed.
 
 A step's own work is yours: if it takes long, give the signs from in there.
 
@@ -320,13 +383,14 @@ A step's own work is yours: if it takes long, give the signs from in there.
 - A journal grows until you bury finished runs, one by one with `bury` or all the old ones with [`autumn`](#autumn). A buried run's id starts over: its steps run again. The ids of letters stay until you forget them with `forget_ids` or the sexton.
 - Every write waits for the disk once, and twice if it crosses into another 512-byte sector. A step takes two writes, a sent letter one, and handling a letter one more on top of its steps.
 - `Life.key` inside a letter depends on the actor's name and the letter's number, so two crypts with the same actor names share keys.
-- `sleep_until`, `haunt` and `vigil` give no sign of life while they sleep. See [Waiting under a watchdog](#waiting-under-a-watchdog).
+- Waits give no sign of life unless you provide `Beating`. See [Waiting under a watchdog](#waiting-under-a-watchdog).
 - `sleep_until` follows the wall clock. Setting the clock forward ends the wait early.
 - The chronicle's times come from the wall clock too, so they are only as right as that is.
 - Keys from `l.key` use Blood's unaudited SHA-256. They are for spotting repeats, not for security.
 - The journal format can change in any version before 1.0.
-- 0.5 opens journals written by any earlier version. Steps recorded before 0.4 have no times.
-- Don't go back to an older version with a journal that a later one has opened. Before 0.4, strigoi doesn't know that a run was given up and would carry on with it. 0.1 doesn't record how much was acknowledged, so the later version could cut off results after a torn write.
+- Offerings from a power cut or a kill in the middle of leaving one can stay behind as files that nothing reads. They do no harm.
+- 0.6 opens journals written by any earlier version. Steps recorded before 0.4 have no times.
+- Don't go back to an older version with a journal that a later one has opened. 0.5 and older ignore a will and go on with whatever settings they were started with. Before 0.4, strigoi doesn't know that a run was given up and would carry on with it. 0.1 doesn't record how much was acknowledged, so the later version could cut off results after a torn write.
 
 ## Development
 
@@ -343,7 +407,7 @@ just harrow
 
 `just hunt` kills a coven of five actors up to 20 times with SIGKILL while they pass coins around, then checks that every coin is still there. The code is in [`coven/coven.blood`](coven/coven.blood).
 
-`just harrow` kills a run of 40 steps with SIGKILL at random moments, about 600 times by default. The steps leave marks in a file, and a script counts them: no `.Once` step may have run twice, and no step may have returned two different results. `just harrow 10000` goes on for longer.
+`just harrow` kills a run of 40 steps with SIGKILL at random moments, about 600 times by default. The steps leave marks in a file, and a script counts them: no `.Once` step may have run twice, and no step may have returned two different results. `just harrow 10000` goes on for longer. Then it leaves 5000 letters for a running vigil while both sides are killed, and checks that each arrived once.
 
 `just bury-alive` does the same to the backup job below, and checks after every kill that each stored backup matches its checksum and that nothing was deleted without a yes.
 
@@ -364,7 +428,7 @@ $ ./ossuary-bin restore /mnt/backups 2026-12-29 ~/restored
 2026-12-29: 212 files restored to /home/ana/restored
 ```
 
-Start it from cron as often as you like: it goes on with whatever was interrupted, and makes one backup a day (in UTC). A question that nobody answers within 20 hours counts as no, and the next night asks again.
+Start it from cron as often as you like: it goes on with whatever was interrupted, and makes one backup a day (in UTC). A question that nobody answers within 20 hours counts as no, and the next night asks again. You can answer while a backup is at work: the answer waits for it.
 
 - **It is an example, not a backup tool to rely on.** The storage service is simulated by a folder, and backups aren't encrypted.
 - It keeps contents, names, modes, times and symbolic links. It doesn't keep owners, extended attributes or hard links, which become separate files. It leaves out sockets, pipes and devices with a warning, and refuses names that aren't UTF-8.

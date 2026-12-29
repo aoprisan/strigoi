@@ -48,10 +48,47 @@ priv fn look_into(dir: str, run: str, name: str) needs { std.sys.Fs, std.sys.Clo
     l.clear(name)?
 }
 
+/// How many letters came, and the sum of what they said.
+@derive(Copy, Eq, Show, std.Json)
+priv struct Heap { priv letters: u64 = 0, priv sum: u64 = 0 }
+
+/// Takes letters until none came for `secs` seconds, then prints what came.
+priv fn keep_altar(dir: str, secs: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { strigoi.Halt } {
+    let c = strigoi.Crypt.open(std.path.join(dir, "journal"))?
+    defer strigoi.Crypt.seal(move c)?
+    c.linger(std.time.seconds(secs.to_i64()))
+    c.vigil() { c, name => c.wake(name, Heap {}) { _n, h, m: u64 => Heap { letters: h.letters + 1, sum: h.sum + m } }? }?
+    let heap = c.look<Heap>("altar")? ?? Heap {}
+    std.sys.Stdio.eprintln("heap: ${heap.letters} ${heap.sum}")
+}
+
+/// Leaves the letters 1 to `last`, starting with the last one it was working on when it was killed.
+priv fn bring(dir: str, last: u64) needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt, std.sys.IoError } {
+    let log = std.path.join(dir, "brought")
+    let from: u64 = 1
+    for line in marks(log)?.lines() { from = std.num.parse_u64(line) ?? from }
+    for n in from..=last {
+        mark(log, "$n")?
+        strigoi.offer_letter(std.path.join(dir, "journal"), "altar", "$n", n)?
+    }
+}
+
+priv fn altar(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let n = std.num.parse_u64(args[2]) ?? { return 2 }
+    try {
+        if args[0] == "keep" { keep_altar(args[1], n)? } else { bring(args[1], n)? }
+        0
+    } catch {
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("harrow: $path: ${kind.message()}"); 1 }
+        h => { std.sys.Stdio.eprintln("harrow: $h"); 1 }
+    }
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host } {
         let args = std.os.args()
-        if args.len() != 2 { std.sys.Stdio.eprintln("usage: harrow DIR RUN"); return 2 }
+        if args.len() == 3 && (args[0] == "keep" || args[0] == "bring") { return altar(args) }
+        if args.len() != 2 { std.sys.Stdio.eprintln("usage: harrow DIR RUN | keep DIR SECONDS | bring DIR LETTERS"); return 2 }
         while true {
             let doubt = try { life(args[0], args[1])?; return 0 } catch {
                 strigoi.Halt.InDoubt(name) => name

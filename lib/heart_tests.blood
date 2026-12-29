@@ -1,0 +1,96 @@
+namespace strigoi
+
+@derive(Copy)
+priv struct Rhythm { priv beats: u64 = 0, priv last: u64 = 0, priv gap: u64 = 0 }
+
+/// Counts the signs of life, and keeps the longest silence before one.
+priv shareable service Pulse {
+    fn beats() -> u64
+    fn gap() -> u64
+    fn note()
+}
+
+priv layer Pulse.Kept(): Pulse needs { std.sys.Clock } {
+    let state: Shared<Mutex<Rhythm>> = Shared.new_mutex<Rhythm>(Rhythm {})
+    fn beats() -> u64 { Shared.with_mutex<Rhythm, u64>(state) { mut r: Rhythm => r.beats } }
+    fn gap() -> u64 { Shared.with_mutex<Rhythm, u64>(state) { mut r: Rhythm => r.gap } }
+    fn note() {
+        let now = std.sys.Clock.now()
+        Shared.with_mutex<Rhythm, ()>(state) { mut r: Rhythm =>
+            r.gap = std.num.max(r.gap, now - r.last)
+            r.last = now
+            r.beats += 1
+        }
+    }
+}
+
+priv layer Heart.Noted: Heart needs { Pulse } { fn beat() { Pulse.note() } }
+
+const HALF: std.time.Duration = std.time.Duration { ns: 500_000_000 }
+
+/// Two failures with waits of 1 and 2 seconds, then an omen that lingers for 10.
+priv fn nag() needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let l = rise("/journal", "other")?
+    defer Life.rest(move l)?
+    let tries: u64 = 0
+    let _ = haunt(mut l, "fetch", Haunting {}) { =>
+        tries += 1
+        let r: Result<u64, Outage> = if tries < 3 { .Err(.TimedOut) } else { .Ok(tries) }
+        r
+    }?
+    l.linger(std.time.seconds(10))
+    if (try omen<bool>(mut l, "go", "?")) != .Err(.Awaiting("go")) { fail Halt.Unknown("the wait") }
+}
+
+test "every wait beats often enough, and takes no longer" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Pulse.Kept } {
+        provide { Heart.Noted } {
+            // sleep_until, for more than the minute it sleeps at once.
+            provide { Beating(HALF) } { nap(90)? }
+            assert std.sys.Clock.now() == std.time.seconds(90).ns.to_u64()
+            provide { Beating(HALF) } { nag()? }
+            assert std.sys.Clock.now() == std.time.seconds(103).ns.to_u64()
+            // vigil, for a letter that is due later and then for one that never comes.
+            let c = Crypt.open("/journal")?
+            defer Crypt.seal(move c)?
+            let _ = c.send_at("igor", "1", std.time.Timestamp { ns: std.time.seconds(200).ns }, 1u64)?
+            c.linger(std.time.seconds(70))
+            provide { Beating(HALF) } { c.vigil() { c, name => c.wake(name, 0u64) { _n, s, m: u64 => s + m }? }? }
+            assert std.sys.Clock.now() == std.time.seconds(270).ns.to_u64()
+        }
+        assert Pulse.gap() == HALF.ns.to_u64()
+        assert Pulse.beats() >= 540
+    }
+}
+
+priv fn rest_for(d: std.time.Duration) needs { std.sys.Clock } { std.sys.Clock.sleep(d) }
+
+test "even a sleep of nothing beats once, and a silly rate doesn't hang" {
+    provide { std.sys.Clock.Test, Pulse.Kept, Heart.Noted } {
+        provide { Beating(std.time.seconds(-1)) } {
+            rest_for(std.time.seconds(-5))
+            assert Pulse.beats() == 1
+            rest_for(std.time.millis(3))
+        }
+        assert std.sys.Clock.now() == 3_000_000
+        assert Pulse.beats() == 5
+    }
+}
+
+test "the file's time is the last sign of life" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live } {
+        let dir = std.r#test.TempDir.new_in("/tmp", "strigoi-heart")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let path = dir.join("alive")?
+        provide { Heart.File(path.clone()) } {
+            Heart.beat()
+            let old = std.time.Timestamp { ns: 1_000_000_000 }
+            std.sys.Fs.set_times(path, .At(old), .At(old))?
+            assert std.sys.Fs.stat(path)?.modified == old
+            Heart.beat()
+            assert std.sys.Fs.stat(path)?.modified.ns > old.ns
+        }
+        // Nowhere to write: that is no reason to stop.
+        provide { Heart.File("/nowhere/at/all") } { Heart.beat() }
+    }
+}

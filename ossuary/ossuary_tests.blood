@@ -57,7 +57,7 @@ test "a backup asks before it deletes, and what it stores can be restored" {
         // Starting again changes nothing while nobody has answered.
         assert nightly(ORDER)?
         assert Vault.list()?.len() == 3
-        answer("/work", "2026-03-01", true)?
+        assert answer("/work", "2026-03-01", true)?
         assert nightly(ORDER)?
         assert Vault.list()? == ["2026-02-28", "2026-03-01"]
         assert with_crypt("/work") { c => c.fate("2026-03-01")? }? == .Some(.Finished)
@@ -75,7 +75,7 @@ test "without an answer, nothing is deleted and the next night asks again" {
         assert with_crypt("/work") { c => c.fate("2026-03-01")? }? == .Some(.Finished)
         assert with_crypt("/work") { c => c.fate("2026-03-02")? }? == .Some(.Open)
         assert Vault.list()?.len() == 4
-        answer("/work", "2026-03-02", true)?
+        assert answer("/work", "2026-03-02", true)?
         assert nightly(ORDER)?
         assert Vault.list()? == ["2026-03-01", "2026-03-02"]
     }
@@ -226,7 +226,7 @@ priv fn whole_night() -> bool needs { std.sys.Fs, std.sys.Clock } {
     provide { std.sys.Stdio.Null, Vault.Folder("/store") } {
         let first = (try nightly(NIGHT)).ok() ?? false
         // Refused if an earlier life has the answer already.
-        let _ = try answer("/work", "2026-03-01", true)
+        let _: Option<bool> = try answer("/work", "2026-03-01", true)
         first && ((try nightly(NIGHT)).ok() ?? false)
     }
 }
@@ -271,4 +271,49 @@ test "a backup survives a power cut after any write: 3, 7, 11 and so on" {
 
 test "a backup survives a power cut after any write: 4, 8, 12 and so on" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, Night() } { assert survives(4)? }
+}
+
+test "an answer can be left while a backup is at work" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Vault.Folder("/store") } {
+        std.sys.Clock.Test.advance(NOON)
+        sources()?
+        earlier()?
+        assert nightly(ORDER)?
+        with_crypt("/work") { _c =>
+            assert !answer("/work", "2026-03-01", true)?
+            let second: Option<bool> = try answer("/work", "2026-03-01", false)
+            assert second.is_none()
+        }?
+        assert nightly(ORDER)?
+        assert Vault.list()? == ["2026-02-28", "2026-03-01"]
+    }
+}
+
+test "a backup keeps to what it was first asked to do" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Vault.Folder("/store") } {
+        std.sys.Clock.Test.advance(NOON)
+        sources()?
+        earlier()?
+        assert nightly(ORDER)?
+        assert answer("/work", "2026-03-01", true)?
+        // Now with a source that isn't there, and room for all.
+        assert nightly(Order { src: "/gone", work: "/work", copies: 9, part: 7 })?
+        assert Vault.list()? == ["2026-02-28", "2026-03-01"]
+    }
+}
+
+test "a backup begun by 0.5 has its plan as a step, and goes on" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null, Vault.Folder("/store") } {
+        std.sys.Clock.Test.advance(NOON)
+        sources()?
+        lasting_dir("/store")?
+        lasting_dir("/work")?
+        {
+            let l = strigoi.rise(journal_of("/work"), "2026-03-01")?
+            defer strigoi.Life.rest(move l)?
+            let _ = strigoi.step(mut l, "plan", .Retry) { => Plan { src: "/src", copies: 2, part: 1500 } }?
+        }
+        assert nightly(Order { src: "/gone", work: "/work", copies: 9, part: 7 })?
+        assert restores("2026-03-01")?
+    }
 }

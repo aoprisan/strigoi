@@ -114,12 +114,16 @@ pub linear struct Life {
     priv closed: bool
     /// What the names of new steps start with: the children we are in, each with a slash.
     priv within: str
+    /// Where the journal is.
+    priv dir: str
+    /// How long an omen waits for an offered answer, in nanoseconds.
+    priv patience: i64
 }
 
 /// Opens the journal in `dir` for `run`. The directory is locked until the life rests, so a
 /// second process fails with `Halt.Store(.Locked)`.
 pub fn rise(dir: str, run: str) -> Life needs { std.sys.Fs } fails { Halt } {
-    rise_in(open_journal(dir)?, run)?
+    rise_in(open_journal(dir)?, dir, run)?
 }
 
 /// Like [[strigoi.rise]], for a journal whose values are encrypted with `key`. A journal is encrypted
@@ -127,19 +131,19 @@ pub fn rise(dir: str, run: str) -> Life needs { std.sys.Fs } fails { Halt } {
 ///
 /// Run ids, step names and actor names stay readable, and so do sizes and the number of steps.
 pub fn rise_sealed(dir: str, run: str, key: Key) -> Life needs { std.sys.Fs, std.sys.Random } fails { Halt } {
-    rise_in(open_sealed_journal(dir, key)?, run)?
+    rise_in(open_sealed_journal(dir, key)?, dir, run)?
 }
 
-priv fn rise_in(move db: Journal, run: str) -> Life needs { std.sys.Fs } fails { Halt } {
-    let l = idle_life(move db)
+priv fn rise_in(move db: Journal, dir: str, run: str) -> Life needs { std.sys.Fs } fails { Halt } {
+    let l = idle_life(move db, dir)
     errdefer { let _ = try Life.rest(move l) }
     enter(mut l, run_root(run))?
     l
 }
 
 /// A life that isn't in any run yet.
-priv fn idle_life(move db: Journal) -> Life {
-    Life { db, root: [], seen: Set.new(), past: Map.new(), at: 0, dues: [], over: .None, closed: false, within: "" }
+priv fn idle_life(move db: Journal, dir: str) -> Life {
+    Life { db, root: [], seen: Set.new(), past: Map.new(), at: 0, dues: [], over: .None, closed: false, within: "", dir: dir.clone(), patience: 0 }
 }
 
 /// Points a life at the run whose keys start with `root`, as if it had just risen.
@@ -219,8 +223,8 @@ pub struct Haunting {
 /// someone clears or settles the step. With `every_life`, later lives try again instead. So let that
 /// error end the run's life: it isn't recorded, and the next life may get a result.
 ///
-/// Between tries it sleeps through `std.sys.Clock`. Whoever watches this process for signs of life hears
-/// nothing meanwhile: see "Waiting under a watchdog" in the README.
+/// Whoever watches this process for signs of life hears nothing between tries, unless you provide
+/// [[strigoi.Beating]].
 pub fn haunt<T: std.Json, F>(mut l: Life, name: str, how: Haunting, op: () -> Result<T, F>) -> Result<T, F> needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
     let full = "${l.within}$name"
     let at = l.claim(full)?
@@ -266,8 +270,8 @@ pub fn haunt<T: std.Json, F>(mut l: Life, name: str, how: Haunting, op: () -> Re
 /// It follows the wall clock, since a monotonic clock doesn't survive a reboot. It wakes at least
 /// once a minute to read the clock again, so it notices a clock change or a suspend.
 ///
-/// Whoever watches this process for signs of life hears nothing meanwhile: see "Waiting under a
-/// watchdog" in the README.
+/// Whoever watches this process for signs of life hears nothing meanwhile, unless you provide
+/// [[strigoi.Beating]].
 pub fn sleep_until(mut l: Life, name: str, deadline: std.time.Timestamp) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
     let full = "${l.within}$name"
     let at = l.claim(full)?
@@ -296,6 +300,7 @@ pub fn omen<T: std.Json>(mut l: Life, name: str, question: str) -> T needs { std
     if l.ask(full, question, .None)? is .Some(raw) {
         return std.json.decode_bytes<T>(raw) catch { _ => fail Halt.Corrupt(full.clone()) }
     }
+    if hear<T>(mut l, full, .None)? is .Some(value) { return value }
     fail Halt.Awaiting(full)
 }
 
@@ -311,6 +316,7 @@ pub fn omen_until<T: std.Json>(mut l: Life, name: str, question: str, deadline: 
     }
     let raw = l.lookup(full, "expires")? ?? { fail Halt.Corrupt(full) }
     let until = time_from(raw) ?? { fail Halt.Corrupt(full) }
+    if hear<T>(mut l, full, .Some(until))? is .Some(value) { return value }
     if std.sys.Clock.wall().ns < until.ns { fail Halt.Awaiting(full) }
     let text = std.json.encode(default)
     l.finish(full, text)?
@@ -321,11 +327,17 @@ pub fn omen_until<T: std.Json>(mut l: Life, name: str, question: str, deadline: 
 /// Claims the omen `name` and returns its answer, or puts the question on disk.
 priv fn Life.ask(mut l: Life, name: str, question: str, deadline: Option<std.time.Timestamp>) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
     let at = l.claim(name)?
-    if l.lookup(name, "done")? is .Some(raw) { return .Some(raw) }
+    if l.lookup(name, "done")? is .Some(raw) {
+        // A life that died right after it recorded the answer left this.
+        unlay(l.dir, answer_path(l.dir, l.root, name))?
+        return .Some(raw)
+    }
     let batch = kv.WriteBatch.new()
     if l.lookup(name, "omen")?.is_none() {
         // It was another kind of step before, and that one never finished.
         if l.lookup(name, "started")?.is_some() { fail Halt.InDoubt(name.clone()) }
+        // Whoever answered before the question was asked didn't mean this one.
+        unlay(l.dir, answer_path(l.dir, l.root, name))?
         batch.put(key_of(l.root, name, "started"), start_bytes(at, std.sys.Clock.wall()))
         batch.put(key_of(l.root, name, "omen"), std.bytes.of_str(question))
     }
@@ -388,6 +400,28 @@ pub fn Life.molt(mut l: Life, change: str) -> bool needs { std.sys.Fs } fails { 
     // On disk together with the next step, or not at all: without one, nothing depends on it.
     l.dues.push(kv.Entry { key: key_of(l.root, RUN_MARK, field), value: [] })
     true
+}
+
+/// Records what this run was asked to do, such as its settings, and returns it. The first life's
+/// `wish` counts: later lives get that one back, whatever they were started with. Call it right after
+/// `rise`, and use only what it returns from there on. A [[strigoi.child]] has a will of its own.
+///
+/// It is on disk when this returns, and from then on [[strigoi.Crypt.restless]] lists the run, even
+/// before its first step. It isn't a step, so a run that began without a will can still get one.
+pub fn Life.will<T: std.Json>(mut l: Life, wish: T) -> T needs { std.sys.Fs } fails { Halt } {
+    if l.last_will<T>()? is .Some(old) { return old }
+    let text = std.json.encode(wish)
+    // As a later life will read it, and before it is too late to change it.
+    let value = std.json.decode<T>(text) catch { _ => fail Halt.Corrupt("will") }
+    l.mark(RUN_MARK, "will${l.within}", std.bytes.of_str(text))?
+    value
+}
+
+/// What [[strigoi.Life.will]] recorded, or `.None` if this run has no will. A program that goes on with
+/// a run it knows nothing about finds its settings here.
+pub fn Life.last_will<T: std.Json>(mut l: Life) -> Option<T> needs { std.sys.Fs } fails { Halt } {
+    let .Some(raw) = l.lookup(RUN_MARK, "will${l.within}")? else { return .None }
+    .Some(std.json.decode_bytes<T>(raw) catch { _ => fail Halt.Corrupt("will") })
 }
 
 /// Says that the run is finished. From then on it starts no new step, and [[strigoi.Crypt.autumn]]
@@ -598,6 +632,8 @@ priv fn Life.begin(mut l: Life, name: str, at: u64) needs { std.sys.Fs, std.sys.
 }
 
 /// The result is on disk when this returns.
+/// For the package's other files, which can't call private methods.
+priv fn record_answer(mut l: Life, name: str, json: str) needs { std.sys.Fs, std.sys.Clock } fails { Halt } { l.finish(name, json)? }
 priv fn Life.finish(mut l: Life, name: str, json: str) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
     let batch = kv.WriteBatch.new()
     batch.put(key_of(l.root, name, "done"), std.bytes.of_str(json))

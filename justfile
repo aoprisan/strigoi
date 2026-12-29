@@ -47,3 +47,4 @@ harrow KILLS="1000":
     trap 'rm -rf "${out:?}"' EXIT
     blood build harrow.main -o "$out/harrow"
     harrow/harrow.sh "$out/harrow" {{KILLS}}
+    harrow/altar.sh "$out/harrow"
