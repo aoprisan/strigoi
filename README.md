@@ -35,7 +35,7 @@ Run it twice: the second run prints the receipt without charging again.
 Add this to `package.blood`, then run `blood pkg lock`:
 
 ```blood
-deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.4.0", path: "lib" }, caps: [.Fs, .Clock, .Random] }]
+deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.5.0", path: "lib" }, caps: [.Fs, .Clock, .Random] }]
 grants: [Grant { via: ["strigoi", "kv"], caps: [.Fs] }]
 ```
 
@@ -112,6 +112,8 @@ let page = strigoi.haunt(mut l, "fetch", strigoi.Haunting { tries: 5 }) { => try
 
 Tries are counted on disk before they run, so a process that crashes on every try runs out too. When the last one fails you get its error, and later lives halt as `Spent` without trying. Like `.Retry`, use it only for work that is safe to repeat.
 
+A job that is started every night shouldn't stay stuck because of one long outage. `every_life: true` counts anew each time the run is started. The last error then isn't final, so don't go on with another step after it: let the run end, and start it again later. Nothing stops a process that crashes on every try, except whoever restarts it.
+
 ## Omens
 
 An omen is a step that only someone outside can finish, such as an operator who has to approve something:
@@ -120,7 +122,7 @@ An omen is a step that only someone outside can finish, such as an operator who 
 if !strigoi.omen<bool>(mut l, "approval", "Send 50 kW to the battery?")? { return call_off(mut l)? }
 ```
 
-Until there is an answer, it halts as `Awaiting`. Let that end the process: nobody can answer while it holds the journal. Then someone runs `tend answer journal approval true --run ID`, or your own program calls `l.answer("approval", true)`, and the next life goes on from there. An answer can't be changed, because the run may have acted on it.
+Until there is an answer, it halts as `Awaiting`. Let that end the process: nobody can answer while it holds the journal. Then someone runs `tend answer journal approval true --run ID`, or your own program calls `l.answer("approval", true)`, and the next life goes on from there. `l.question(name)` is the text to show them. An answer can't be changed, because the run may have acted on it.
 
 `omen_until` also takes a deadline and a default. Once the deadline has passed, the default becomes the answer. Nothing wakes the run by itself, so start it again after the deadline. A late answer counts until then.
 
@@ -313,7 +315,7 @@ Tools for the person sorting it out:
 - The chronicle's times come from the wall clock too, so they are only as right as that is.
 - Keys from `l.key` use Blood's unaudited SHA-256. They are for spotting repeats, not for security.
 - The journal format can change in any version before 1.0.
-- 0.4 opens journals written by any earlier version. Steps recorded before 0.4 have no times.
+- 0.5 opens journals written by any earlier version. Steps recorded before 0.4 have no times.
 - Don't go back to an older version with a journal that a later one has opened. Before 0.4, strigoi doesn't know that a run was given up and would carry on with it. 0.1 doesn't record how much was acknowledged, so the later version could cut off results after a torn write.
 
 ## Development

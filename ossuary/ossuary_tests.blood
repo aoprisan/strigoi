@@ -137,13 +137,33 @@ test "a lost archive is noticed, and packed again under a new name" {
         // A file where the store should be keeps every upload from working.
         std.sys.Fs.write("/store", [])?
         provide { Vault.Folder("/store") } {
-            let stopped = try { let _ = nightly(ORDER)?; false } catch { Fault { .. } => true, _ => ? }
-            assert stopped
+            assert unreachable()?
             std.sys.Fs.remove("/store")?
             std.sys.Fs.remove("/work/2026-03-01.tar")?
             assert nightly(ORDER)?
             assert Vault.list()? == ["2026-03-01.2"]
             assert restores("2026-03-01.2")?
+        }
+    }
+}
+
+/// Whether a night ends because the vault doesn't answer.
+priv fn unreachable() -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Vault } fails { strigoi.Halt } {
+    try { !nightly(ORDER)? } catch { Fault { .. } => true, _ => ? }
+}
+
+test "a vault that stays away for days doesn't use up the tries" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        std.sys.Clock.Test.advance(NOON)
+        sources()?
+        std.sys.Fs.write("/store", [])?
+        provide { Vault.Folder("/store") } {
+            for _ in 0u64..5 { assert unreachable()? }
+            std.sys.Fs.remove("/store")?
+            assert nightly(ORDER)?
+            // The same run got through.
+            assert Vault.list()? == ["2026-03-01"]
+            assert restores("2026-03-01")?
         }
     }
 }

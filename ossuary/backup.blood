@@ -33,6 +33,8 @@ pub enum End {
 const REMEMBER_DAYS: i64 = 30
 /// Less than a day, so that a question is closed when the next night asks again.
 const ANSWER_HOURS: i64 = 20
+/// If the vault stays away, the run stays open, and the next start goes on from there.
+const PATIENCE: strigoi.Haunting = strigoi.Haunting { tries: 3, every_life: true }
 
 priv fn journal_of(work: str) -> str { std.path.join(work, "journal") }
 priv fn say(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(line) }
@@ -61,7 +63,9 @@ pub fn nightly(o: Order) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Stdi
         match stands {
             .None => {}
             .Some(.Undone) => continue
-            .Some(_) => { say("$run: made already"); break }
+            .Some(.Finished) => { say("$run: made already"); break }
+            // It was gone on with just now, and has said how it stands.
+            .Some(_) => break
         }
         say("$run: starting")
         let end = attempt(o, run)?
@@ -97,8 +101,8 @@ pub fn attempt(o: Order, run: str) -> End needs { std.sys.Fs, std.sys.Clock, std
     defer strigoi.Life.rest(move l)?
     try { back_up(mut l, o, run)? } catch {
         strigoi.Halt.Awaiting(name) => {
-            for d in l.chronicle()? { if d.name == name { return .Asked(d.asks.clone() ?? "") } }
-            fail strigoi.Halt.Awaiting(name.clone())
+            let asked = l.question(name)? ?? { fail strigoi.Halt.Awaiting(name.clone()) }
+            .Asked(asked)
         }
         _ => ?
     }
@@ -116,33 +120,33 @@ priv fn back_up(mut l: strigoi.Life, o: Order, run: str) -> End needs { std.sys.
 
     let parts = (packed.bytes + plan.part - 1) / plan.part
     for n in 1u64..=parts {
-        let sent = strigoi.step(mut l, "part $n", .Retry) { =>
+        let sent = persist(mut l, "part $n") { =>
             say("  upload part $n of $parts")
-            send_part(archive, run, packed.bytes, plan.part, n)?
+            try send_part(archive, run, packed.bytes, plan.part, n)
         }?
         if !sent { return give_up(mut l, archive, run)? }
     }
-    let joined = strigoi.step(mut l, "join", .Retry) { => insist() { => try Vault.join(run, parts) }? }?
+    let joined = persist(mut l, "join") { => try Vault.join(run, parts) }?
     if !joined { return give_up(mut l, archive, run)? }
 
     // What counts is what can be read back.
-    let right = strigoi.step(mut l, "check", .Retry) { =>
+    let right = persist(mut l, "check") { => try {
         say("  check")
-        let (bytes, sha) = hash_all() { at, buf => insist() { => try Vault.read(run, at, mut buf) }? }?
+        let (bytes, sha) = hash_all() { at, buf => Vault.read(run, at, mut buf)? }?
         bytes == packed.bytes && sha == packed.sha
-    }?
+    } }?
     if !right { return give_up(mut l, archive, run)? }
-    strigoi.step(mut l, "publish", .Retry) { => insist() { => try Vault.publish(run, packed.sha) }?; true }?
+    let _ = persist(mut l, "publish") { => try { Vault.publish(run, packed.sha)?; true } }?
     strigoi.step(mut l, "tidy", .Retry) { => remove_archive(archive)?; true }?
 
-    let old = strigoi.step(mut l, "old ones", .Retry) { => too_many(insist() { => try Vault.list() }?, plan.copies) }?
+    let old = persist(mut l, "old ones") { => try { too_many(Vault.list()?, plan.copies) } }?
     if !old.is_empty() && may_delete(mut l, old)? {
         for key in old {
-            strigoi.step(mut l, "delete $key", .Retry) { =>
+            let _ = persist(mut l, "delete $key") { => try {
                 say("  delete $key")
-                insist() { => try Vault.remove(key) }?
+                Vault.remove(key)?
                 true
-            }?
+            } }?
         }
     }
     l.amen()?
@@ -162,7 +166,7 @@ priv fn too_many(all: Vec<str>, copies: u64) -> Vec<str> {
 }
 
 /// False if the archive isn't what was packed any more, which no further try would mend.
-priv fn send_part(archive: str, run: str, bytes: u64, size: u64, n: u64) -> bool needs { std.sys.Fs, std.sys.Clock, Vault } fails { Fault } {
+priv fn send_part(archive: str, run: str, bytes: u64, size: u64, n: u64) -> bool needs { std.sys.Fs, Vault } fails { Fault } {
     let at = (n - 1) * size
     let len = if bytes - at < size { bytes - at } else { size }
     let whole = try {
@@ -172,7 +176,7 @@ priv fn send_part(archive: str, run: str, bytes: u64, size: u64, n: u64) -> bool
         if std.sys.Fs.size(fd)? != bytes { return false }
         std.sys.Fs.read_exact_at(fd, at, len)?
     } catch { e => fail trouble("reading the archive", e) }
-    insist() { => try Vault.put(run, n, whole.clone()) }?
+    Vault.put(run, n, whole)?
     true
 }
 
@@ -181,7 +185,7 @@ priv fn give_up(mut l: strigoi.Life, archive: str, run: str) -> End needs { std.
     say("  the copy isn't right, so it goes")
     strigoi.unwind(mut l) { l, name =>
         if name == "part 1" {
-            strigoi.undo(mut l, name, .Retry) { _sent: bool => insist() { => try Vault.drop(run) }? }?
+            strigoi.undo(mut l, name, .Retry) { _sent: bool => Vault.drop(run)? }?
         } else if name == "pack" {
             strigoi.undo(mut l, name, .Retry) { _p: Packed => remove_archive(archive)? }?
         }
@@ -195,13 +199,10 @@ priv fn remove_archive(path: str) needs { std.sys.Fs } fails { Fault } {
     try { if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? } } catch { e => fail trouble("removing the archive", e) }
 }
 
-/// Tries three times. If the vault stays away, the run stays open and a later start goes on from here.
-priv fn insist<T>(op: () -> Result<T, Fault>) -> T needs { std.sys.Clock } fails { Fault } {
-    for n in 1i64..3 {
-        if op() is .Ok(v) { return v }
-        std.sys.Clock.sleep(std.time.seconds(n))
-    }
-    op()?
+/// A step that is tried a few times whenever the job is started.
+priv fn persist<T: std.Json>(mut l: strigoi.Life, name: str, op: () -> Result<T, Fault>) -> T needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt, Fault } {
+    let end = strigoi.haunt(mut l, name, PATIENCE, op)?
+    end?
 }
 
 /// Answers the question of `run`.
