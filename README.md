@@ -39,7 +39,7 @@ deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/s
 grants: [Grant { via: ["strigoi", "kv"], caps: [.Fs] }]
 ```
 
-Your package's own `caps` must include those three. `.Random` is only used for [encrypted journals](#encrypted-journals). strigoi needs Blood 0.0.25.
+Your package's own `caps` must include those three. `.Random` is only used for [encrypted journals](#encrypted-journals). strigoi needs Blood 0.0.26, whose `kv` rejects table files that 0.0.25 wrote: finish what is open in an old journal before you upgrade.
 
 ## Undead actors
 
