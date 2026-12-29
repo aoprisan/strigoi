@@ -537,3 +537,48 @@ test "old ids are forgotten, but not those of letters still here" {
         for id in ["done", "undated"] { assert c.send("a", id, 1u64)? }
     }
 }
+
+/// Cuts every sleep into seconds and tells `World` before each one, as a process under a watchdog does.
+priv layer Clock.Beating: std.sys.Clock needs { std.sys.Clock, World } {
+    fn sleep(d: std.time.Duration) {
+        let left = d.ns
+        while left > 0 {
+            World.send()
+            let slice = std.num.min(left, 1_000_000_000)
+            std.sys.Clock.sleep(std.time.Duration { ns: slice })
+            left -= slice
+        }
+    }
+    ..
+}
+
+// The README promises this to whoever runs under a watchdog. A wait that went around the clock it was
+// given would be silent, and the process would be killed.
+test "every wait goes through the clock it is given" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        provide { Clock.Beating } { nap(300)? }
+        assert std.sys.Clock.now() == std.time.seconds(300).ns.to_u64()
+        assert World.sends() == 300
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        let l = rise("/journal", "run")?
+        defer Life.rest(move l)?
+        let tries: u64 = 0
+        provide { Clock.Beating } {
+            let _ = haunt(mut l, "fetch", Haunting {}) { =>
+                tries += 1
+                let r: Result<u64, Outage> = if tries < 4 { .Err(.TimedOut) } else { .Ok(tries) }
+                r
+            }?
+        }
+        // 1 + 2 + 4 seconds.
+        assert World.sends() == 7
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        let _ = c.send_at("Ana", "1", at(90), 1u64)?
+        provide { Clock.Beating } { c.vigil() { c, name => serve_all(mut c, name, mut [])? }? }
+        assert World.sends() == 90
+    }
+}

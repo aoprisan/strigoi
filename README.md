@@ -303,6 +303,15 @@ Tools for the person sorting it out:
 
 **Close the life on every path.** `Life` is linear, so the compiler insists. `defer strigoi.Life.rest(move l)?` right after `rise` covers it.
 
+### Waiting under a watchdog
+
+**`sleep_until`, `haunt` and `vigil` sleep without a sign of life.** If something kills your process when it is silent for too long, as [draculea](https://github.com/aoprisan/draculea), a systemd watchdog or a liveness probe does, it kills a healthy one in the middle of the wait. The next life waits on and is killed too, until the deadline passes or the watchdog gives up. In `haunt` every life uses up at least one more try. With `every_life` the tries never run out, so only the watchdog ends it.
+
+- **Wait for hours outside the process.** An [omen](#omens) with a deadline halts at once. Rest the life, give your signs of life, and rise again when there is an answer or the deadline has passed.
+- **For short waits, pass a clock that gives the signs.** All three sleep only through `std.sys.Clock`, so a layer of your own hears every wait and can cut it into slices. For draculea there is a [recipe](https://github.com/aoprisan/draculea/blob/main/docs/library.md#wait-longer-than-silence) with such a clock.
+
+A step's own work is yours: if it takes long, give the signs from in there.
+
 ## Limits
 
 - **No secrets.** Step results are stored as plain JSON, unless the journal is [encrypted](#encrypted-journals), and that is unaudited.
@@ -311,6 +320,7 @@ Tools for the person sorting it out:
 - A journal grows until you bury finished runs, one by one with `bury` or all the old ones with [`autumn`](#autumn). A buried run's id starts over: its steps run again. The ids of letters stay until you forget them with `forget_ids` or the sexton.
 - Every write waits for the disk once, and twice if it crosses into another 512-byte sector. A step takes two writes, a sent letter one, and handling a letter one more on top of its steps.
 - `Life.key` inside a letter depends on the actor's name and the letter's number, so two crypts with the same actor names share keys.
+- `sleep_until`, `haunt` and `vigil` give no sign of life while they sleep. See [Waiting under a watchdog](#waiting-under-a-watchdog).
 - `sleep_until` follows the wall clock. Setting the clock forward ends the wait early.
 - The chronicle's times come from the wall clock too, so they are only as right as that is.
 - Keys from `l.key` use Blood's unaudited SHA-256. They are for spotting repeats, not for security.

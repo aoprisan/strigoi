@@ -218,6 +218,9 @@ pub struct Haunting {
 /// When the last try fails, you get its error. Later lives halt as `Spent` without trying, until
 /// someone clears or settles the step. With `every_life`, later lives try again instead. So let that
 /// error end the run's life: it isn't recorded, and the next life may get a result.
+///
+/// Between tries it sleeps through `std.sys.Clock`. Whoever watches this process for signs of life hears
+/// nothing meanwhile: see "Waiting under a watchdog" in the README.
 pub fn haunt<T: std.Json, F>(mut l: Life, name: str, how: Haunting, op: () -> Result<T, F>) -> Result<T, F> needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
     let full = "${l.within}$name"
     let at = l.claim(full)?
@@ -262,6 +265,9 @@ pub fn haunt<T: std.Json, F>(mut l: Life, name: str, how: Haunting, op: () -> Re
 ///
 /// It follows the wall clock, since a monotonic clock doesn't survive a reboot. It wakes at least
 /// once a minute to read the clock again, so it notices a clock change or a suspend.
+///
+/// Whoever watches this process for signs of life hears nothing meanwhile: see "Waiting under a
+/// watchdog" in the README.
 pub fn sleep_until(mut l: Life, name: str, deadline: std.time.Timestamp) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
     let full = "${l.within}$name"
     let at = l.claim(full)?
