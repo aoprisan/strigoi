@@ -174,3 +174,45 @@ test "a mistyped path creates nothing" {
         assert tells(["steps", "/j", "--run", "a", "--actor", "b"])? == "error: give either --run or --actor"
     }
 }
+
+priv fn permit() -> bool needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt } {
+    let l = strigoi.rise("/j", "boiler")?
+    defer strigoi.Life.rest(move l)?
+    let _ = l.will(80u64)?
+    strigoi.omen<bool>(mut l, "permit", "Heat to 80?")?
+}
+
+test "leave an answer and a letter for a running program" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert tells(["offer", "/j", "permit", "true", "--run", "boiler"])? == "error: no journal in /j"
+        assert (try permit()) == .Err(.Awaiting("permit"))
+        {
+            // The program is running, so nobody else can open the journal.
+            let c = strigoi.Crypt.open("/j")?
+            defer strigoi.Crypt.seal(move c)?
+            assert tells(["answer", "/j", "permit", "true", "--run", "boiler"])?.contains("leave an answer with 'offer'")
+            assert tells(["offer", "/j", "permit", "true", "--run", "boiler"])? == "permit: left true. The run takes it when it gets there\n"
+            assert tells(["offer", "/j", "permit", "false", "--run", "boiler"])? == "error: an answer to 'permit' lies there already"
+            assert tells(["offer", "/j", "permit", "{oops", "--run", "boiler"])? == "error: not JSON: {oops"
+            assert tells(["post", "/j", "igor", "\"bell\"", "--id", "1"])? == "igor: left letter '1'\n"
+            assert tells(["offerings", "/j"])? == "igor: letter '1': \"bell\"\nboiler: permit: true\n"
+            assert c.collect()? == 1
+            assert c.wake("igor", "") { _n, _s, m: str => m.clone() }?
+            assert c.look<str>("igor")? == .Some("bell")
+        }
+        assert permit()?
+        assert tells(["offerings", "/j"])? == ""
+    }
+}
+
+test "a run with a will and no step yet is known" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        {
+            let l = strigoi.rise("/j", "boiler")?
+            defer strigoi.Life.rest(move l)?
+            let _ = l.will(80u64)?
+        }
+        assert tells(["steps", "/j", "--run", "boiler"])? == ""
+        assert tells(["steps", "/j", "--run", "kettle"])? == "error: no run called 'kettle'"
+    }
+}

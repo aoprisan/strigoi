@@ -62,16 +62,16 @@ pub struct Tomb {
 /// Opens the crypt in `dir`. It locks the directory, as [[strigoi.rise]] does, and the two can share
 /// one directory at different times.
 pub fn Crypt.open(dir: str) -> Crypt needs { std.sys.Fs } fails { Halt } {
-    crypt_in(open_journal(dir)?)
+    crypt_in(open_journal(dir)?, dir)
 }
 
 /// Like [[strigoi.Crypt.open]], for a journal whose values are encrypted: see [[strigoi.rise_sealed]].
 pub fn Crypt.open_sealed(dir: str, key: Key) -> Crypt needs { std.sys.Fs, std.sys.Random } fails { Halt } {
-    crypt_in(open_sealed_journal(dir, key)?)
+    crypt_in(open_sealed_journal(dir, key)?, dir)
 }
 
-priv fn crypt_in(move db: Journal) -> Crypt {
-    Crypt { night: Night { life: idle_life(move db), actor: "", out: [], asked_by: .None, closes: .None, asks: [], number: 0 } }
+priv fn crypt_in(move db: Journal, dir: str) -> Crypt {
+    Crypt { night: Night { life: idle_life(move db, dir), actor: "", out: [], asked_by: .None, closes: .None, asks: [], number: 0 } }
 }
 
 /// Closes the crypt. The actors keep.
@@ -361,6 +361,8 @@ pub fn Crypt.restless(mut c: Crypt) -> Vec<str> needs { std.sys.Fs } fails { Hal
 ///
 /// Letters sent with 0.2 have no date. They count as sent the first time this looks at them.
 pub fn Crypt.forget_ids(mut c: Crypt, older: std.time.Duration) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    // One that was delivered but whose file is still there must be recognized now, or never.
+    let _ = c.collect()?
     let now = due_at(std.sys.Clock.wall())
     let limit: u64 = if older.ns > 0 { older.ns.to_u64() } else { 0 }
     let gone: u64 = 0
@@ -396,11 +398,15 @@ pub fn Crypt.forget_ids(mut c: Crypt, older: std.time.Duration) -> u64 needs { s
 /// [[strigoi.Crypt.stake]] the letter and return true. If `serve` returns false for an actor it
 /// doesn't know, the vigil fails with `Halt.Unknown`.
 ///
-/// While it sleeps, whoever watches this process for signs of life hears nothing: see "Waiting under a
-/// watchdog" in the README.
+/// It also delivers letters that other processes left with [[strigoi.offer_letter]]. While it sleeps, it
+/// looks for them once a second, or once a minute if nobody ever left one. See [[strigoi.Crypt.linger]].
+///
+/// While it sleeps, whoever watches this process for signs of life hears nothing, unless you provide
+/// [[strigoi.Beating]].
 pub fn Crypt.vigil(mut c: Crypt, serve: (mut Crypt, str) -> bool fails E) needs { std.sys.Fs, std.sys.Clock } fails { Halt, E } {
+    let idle: i64 = 0
     while true {
-        let woke = false
+        let woke = c.collect()? > 0
         let soonest: Option<u64> = .None
         let at = c.actor_after(.None)?
         while at is .Some(actor) {
@@ -412,10 +418,10 @@ pub fn Crypt.vigil(mut c: Crypt, serve: (mut Crypt, str) -> bool fails E) needs 
             }
             at = c.actor_after(.Some(actor))?
         }
-        if !woke {
-            let .Some(until) = soonest else { return }
-            doze(until.to_i64())
-        }
+        if woke { idle = 0; continue }
+        let left = c.night.life.patience - idle
+        if soonest is .None && left <= 0 { return }
+        idle += c.listen_out(soonest, left)?
     }
 }
 
@@ -423,9 +429,9 @@ pub fn Crypt.vigil(mut c: Crypt, serve: (mut Crypt, str) -> bool fails E) needs 
 /// won't bury a run with an unfinished step, which fails with `Halt.InDoubt` or `Halt.Awaiting`, or
 /// one that is only half undone, which fails with `Halt.Abandoned` and the run's name.
 pub fn Crypt.bury(mut c: Crypt, run: str) needs { std.sys.Fs } fails { Halt } {
+    if c.fate(run)?.is_none() { fail Halt.Unknown(run.clone()) }
     enter(mut c.night.life, run_root(run))?
     let deeds = c.night.life.chronicle()?
-    if deeds.is_empty() { fail Halt.Unknown(run.clone()) }
     let fate = c.night.life.fate()?
     for d in deeds {
         // Nobody waits for these any more.
@@ -437,6 +443,28 @@ pub fn Crypt.bury(mut c: Crypt, run: str) needs { std.sys.Fs } fails { Halt } {
     let batch = kv.WriteBatch.new()
     forget(c.night.life.db, mut batch, run_root(run))?
     c.commit(batch)?
+}
+
+/// Sleeps for at most a minute: until the next letter is due, or for `left` if there is none, but not
+/// past the moment someone leaves a letter. Returns how long that was.
+priv fn Crypt.listen_out(c: Crypt, soonest: Option<u64>, left: i64) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let second: i64 = 1_000_000_000
+    // Nobody can have left anything where nobody ever did, unless we are here to wait for that.
+    let sharp = left > 0 || offered_ever(c.night.life.dir)?
+    let slept: i64 = 0
+    while slept < 60 * second {
+        let rest = 60 * second - slept
+        match soonest {
+            .Some(due) => rest = std.num.min(rest, due.to_i64() - std.sys.Clock.wall().ns)
+            .None => rest = std.num.min(rest, left - slept)
+        }
+        if rest <= 0 { break }
+        let nap = if sharp { std.num.min(rest, second) } else { rest }
+        std.sys.Clock.sleep(std.time.Duration { ns: nap })
+        slept += nap
+        if sharp && offered_letter(c.night.life.dir)? { break }
+    }
+    slept
 }
 
 /// Buries every run that ended more than `older` ago, and returns their ids. A run has ended if it
@@ -533,6 +561,10 @@ priv fn Crypt.staked_slot(c: Crypt, actor: str, number: u64) -> Slot needs { std
     fail Halt.Unknown("$actor #$number")
 }
 
+/// For the package's other files, which can't call private methods.
+priv fn deliver(mut c: Crypt, to: str, id: str, move body: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    c.post(to, id, 0, move body)?
+}
 priv fn Crypt.post(mut c: Crypt, to: str, id: str, due: u64, move body: Vec<u8>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
     let seen = std.bytes.Bytes.new()
     seen.push_bytes(actor_key(to, "seen"))

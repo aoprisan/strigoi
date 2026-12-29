@@ -1,0 +1,228 @@
+// Answers and letters for a journal that another process has open.
+//
+// Each is a file in `offerings`, inside the journal's directory. It appears there whole, by a link to
+// a finished file. The process that has the journal records what the file says and only then removes it,
+// so a crash in between means that it is read twice, which does no harm: a question has its answer by
+// then, and a letter's id is known.
+namespace strigoi
+
+/// What a file says. For an answer, `to` is the run and `name` the omen. For a letter, they are the
+/// actor and the letter's id.
+@derive(Eq, Show, std.Json)
+priv struct Offer { priv to: str, priv name: str, priv json: str }
+
+/// Something that lies in a journal's offerings.
+@derive(Eq, Show)
+pub enum Offering {
+    Answer { run: str, omen: str, json: str }
+    Letter { actor: str, id: str, json: str }
+    /// It couldn't be used: the file is damaged, or an answer hadn't the type that its omen returns.
+    Refused { file: str }
+}
+
+/// More than anyone would answer. A bigger file is refused instead of read.
+const OFFER_LIMIT: u64 = 1_048_576
+const ANSWER_END: str = ".answer"
+const LETTER_END: str = ".letter"
+const REFUSED_END: str = ".refused"
+
+priv fn offerings_dir(dir: str) -> str { std.path.join(dir, "offerings") }
+
+priv fn answer_path(dir: str, root: [u8], omen: str) -> str {
+    std.path.join(offerings_dir(dir), "${std.enc.hex_32(std.crypto.sha256(key_of(root, omen, "offering")))}$ANSWER_END")
+}
+
+/// Leaves an answer to the [[strigoi.omen]] `name` of `run`, for a process that has the journal in `dir`
+/// open. It is on disk when this returns. Returns false if an answer lies there already.
+///
+/// This can't tell whether the answer will be used. The run takes it when it next gets to the omen, or
+/// at once if it is waiting there: see [[strigoi.Life.linger]]. An answer that was left before the
+/// question was asked is thrown away, and one that hasn't the omen's type is set aside as refused.
+///
+/// It isn't encrypted, even if the journal is. Whoever may write to the directory may answer.
+pub fn offer_answer<T: std.Json>(dir: str, run: str, name: str, value: T) -> bool needs { std.sys.Fs } fails { Halt } {
+    lay(dir, answer_path(dir, run_root(run), name), Offer { to: run.clone(), name: name.clone(), json: std.json.encode(value) })?
+}
+
+/// Leaves a letter for `to`, for a process that has the crypt in `dir` open. It is on disk when this
+/// returns. [[strigoi.Crypt.vigil]] and [[strigoi.Crypt.collect]] deliver it, as if sent with this `id`:
+/// one that the actor has had before does nothing. Letters come in the order of the clocks they were
+/// offered by.
+///
+/// It isn't encrypted, even if the crypt is. Whoever may write to the directory may send.
+pub fn offer_letter<M: std.Json>(dir: str, to: str, id: str, message: M) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let name = ""
+    std.text.push_u64_pad_start(mut name, due_at(std.sys.Clock.wall()), 20, std.text.Char(48u32))
+    name.push("-${std.enc.hex_32(std.crypto.sha256(key_of(run_root(to), id, "offering")))}$LETTER_END")
+    // The same letter in the same nanosecond is the same letter.
+    let _ = lay(dir, std.path.join(offerings_dir(dir), name), Offer { to: to.clone(), name: id.clone(), json: std.json.encode(message) })?
+}
+
+/// What lies in the offerings of the journal in `dir`. It doesn't open the journal, so it works while
+/// another process has it open.
+pub fn offerings(dir: str) -> Vec<Offering> needs { std.sys.Fs } fails { Halt } {
+    let out: Vec<Offering> = []
+    for name in offered(dir)? {
+        let path = std.path.join(offerings_dir(dir), name)
+        if name.ends_with(REFUSED_END) { out.push(.Refused { file: path }); continue }
+        out.push(match read_offer(path)? {
+            // Taken a moment ago.
+            .None => continue
+            .Some(.None) => .Refused { file: path }
+            .Some(.Some(Offer { to, name: what, json })) => if name.ends_with(ANSWER_END) {
+                .Answer { run: to.clone(), omen: what.clone(), json: json.clone() }
+            } else {
+                .Letter { actor: to.clone(), id: what.clone(), json: json.clone() }
+            }
+        })
+    }
+    out
+}
+
+/// The files' names, sorted. Letters start with their time.
+priv fn offered(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Halt } {
+    let out: Vec<str> = []
+    let list = std.sys.Fs.list(offerings_dir(dir)) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return out
+        std.sys.IoError { .. } => fail Halt.Store(.Io)
+    }
+    for e in list {
+        if e.name.ends_with(ANSWER_END) || e.name.ends_with(LETTER_END) || e.name.ends_with(REFUSED_END) { out.push(e.name.clone()) }
+    }
+    out.sort()
+    out
+}
+
+/// Whether anybody ever left anything here.
+priv fn offered_ever(dir: str) -> bool needs { std.sys.Fs } fails { Halt } {
+    std.sys.Fs.exists(offerings_dir(dir)) catch { std.sys.IoError { .. } => fail Halt.Store(.Io) }
+}
+
+/// Puts a file in place whole, unless there is one of that name.
+priv fn lay(dir: str, path: str, offer: Offer) -> bool needs { std.sys.Fs } fails { Halt } {
+    let there = std.sys.Fs.exists(dir) catch { std.sys.IoError { .. } => fail Halt.Store(.Io) }
+    // Opening a journal creates it, but nobody would ever look in one that was mistyped here.
+    if !there { fail Halt.Store(.NotFound) }
+    let text = std.json.encode(offer)
+    if text.len() > OFFER_LIMIT { fail Halt.Store(.Usage) }
+    let (a, b) = std.sys.Fs.temp_seed(path)
+    let half = "$path.$a-$b"
+    try {
+        let place = offerings_dir(dir)
+        std.sys.Fs.make_dir_all(place)?
+        // Even if it was there: whoever made it may have died before this.
+        sync_dir(dir)?
+        std.sys.Fs.write(half, std.bytes.of_str(text))?
+        defer { let _ = try std.sys.Fs.remove(half) }
+        let new = match (try std.sys.Fs.link_os(std.path.OsPath.from_str(half), std.path.OsPath.from_str(path))) {
+            .Ok(_) => true
+            .Err(std.sys.IoError { kind: .Exists, .. }) => false
+            .Err(e) => fail e
+        }
+        sync_dir(place)?
+        new
+    } catch { std.sys.IoError { .. } => fail Halt.Store(.Io) }
+}
+
+priv fn sync_dir(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(path))?
+}
+
+/// `.None` if there is no such file, and `.Some(.None)` if it makes no sense.
+priv fn read_offer(path: str) -> Option<Option<Offer>> needs { std.sys.Fs } fails { Halt } {
+    let there = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => fail Halt.Store(.Io) }
+    if !there { return .None }
+    let raw = std.sys.Fs.read_regular_bounded_nofollow(path, OFFER_LIMIT) catch {
+        std.sys.IoError { kind: .NotFound, .. } => return .None
+        // Too big, or not a file.
+        std.sys.IoError { .. } => return .Some(.None)
+    }
+    .Some((try std.json.decode_bytes<Offer>(raw.view_of())).ok())
+}
+
+/// Removes a file, if it is there, so that it stays removed.
+priv fn unlay(dir: str, path: str) needs { std.sys.Fs } fails { Halt } {
+    try {
+        if !std.sys.Fs.exists(path)? { return }
+        std.sys.Fs.remove(path)?
+        sync_dir(offerings_dir(dir))?
+    } catch { std.sys.IoError { .. } => fail Halt.Store(.Io) }
+}
+
+/// Sets a file aside that can't be used, and makes way for a better one.
+priv fn refuse(path: str) needs { std.sys.Fs } fails { Halt } {
+    std.sys.Fs.rename(path, "$path$REFUSED_END") catch { std.sys.IoError { .. } => fail Halt.Store(.Io) }
+}
+
+/// Lets the omens of this life wait for an answer that someone leaves with [[strigoi.offer_answer]],
+/// each for up to `how_long`, before they halt as `Awaiting`. It looks once a second. Without this, an
+/// omen looks once.
+pub fn Life.linger(mut l: Life, how_long: std.time.Duration) { l.patience = how_long.ns }
+
+/// The answer to the omen `name` that someone left, once it is recorded. Waits for one as long as the
+/// life lingers, but not past `until`.
+priv fn hear<T: std.Json>(mut l: Life, name: str, until: Option<std.time.Timestamp>) -> Option<T> needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    // Nobody outside knows the number of the letter in hand, so nobody can answer its omens this way.
+    if l.root[0] != 0 { return .None }
+    let left = l.patience
+    while true {
+        if take_answer<T>(mut l, name)? is .Some(value) { return .Some(value) }
+        let nap = std.num.min(left, 1_000_000_000)
+        if until is .Some(t) { nap = std.num.min(nap, t.ns - std.sys.Clock.wall().ns) }
+        if nap <= 0 { return .None }
+        std.sys.Clock.sleep(std.time.Duration { ns: nap })
+        left -= nap
+    }
+    .None
+}
+
+priv fn take_answer<T: std.Json>(mut l: Life, name: str) -> Option<T> needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let path = answer_path(l.dir, l.root, name)
+    let .Some(found) = read_offer(path)? else { return .None }
+    let .Some(offer) = found else {
+        refuse(path)?
+        return .None
+    }
+    // An answer can't be changed once it is recorded, so one of the wrong type must not get that far.
+    match (try std.json.decode<T>(offer.json)) {
+        .Ok(value) => {
+            record_answer(mut l, name, std.json.encode(value))?
+            unlay(l.dir, path)?
+            .Some(value)
+        }
+        .Err(_) => { refuse(path)?; .None }
+    }
+}
+
+/// Delivers the letters that others left with [[strigoi.offer_letter]], and returns how many were new.
+/// [[strigoi.Crypt.vigil]] does this by itself.
+pub fn Crypt.collect(mut c: Crypt) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let count: u64 = 0
+    let dir = c.night.life.dir.clone()
+    for name in offered(dir)? {
+        if !name.ends_with(LETTER_END) { continue }
+        let path = std.path.join(offerings_dir(dir), name)
+        let .Some(found) = read_offer(path)? else { continue }
+        let .Some(offer) = found else {
+            refuse(path)?
+            continue
+        }
+        if (try std.json.Value.parse(offer.json)).is_err() {
+            refuse(path)?
+            continue
+        }
+        if deliver(mut c, offer.to, offer.name, std.bytes.of_str(offer.json))? { count += 1 }
+        unlay(dir, path)?
+    }
+    count
+}
+
+/// Lets [[strigoi.Crypt.vigil]] wait for offered letters when none are left, and return only after
+/// `how_long` without one. It looks once a second.
+pub fn Crypt.linger(mut c: Crypt, how_long: std.time.Duration) { c.night.life.patience = how_long.ns }
+
+/// Whether someone left a letter.
+priv fn offered_letter(dir: str) -> bool needs { std.sys.Fs } fails { Halt } {
+    for name in offered(dir)? { if name.ends_with(LETTER_END) { return true } }
+    false
+}

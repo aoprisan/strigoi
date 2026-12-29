@@ -2,7 +2,7 @@
 namespace sexton
 
 @derive(cli.Command)
-@cli.Command(name: "sexton", version: "0.5.0")
+@cli.Command(name: "sexton", version: "0.6.0")
 priv enum Cli {
     /// List the runs and how far each one got
     Runs {
@@ -44,6 +44,33 @@ priv enum Cli {
         run: Option<str>,
         @cli.Command(help: "The actor", value_name: "NAME")
         actor: Option<str>,
+    }
+    /// Leave an answer for a program that is running, which takes it when it gets to the omen
+    Offer {
+        @cli.Command(positional: true, help: "The journal's directory")
+        dir: str,
+        @cli.Command(positional: true, help: "The omen")
+        step: str,
+        @cli.Command(positional: true, help: "The answer as JSON, such as true, 50 or '\"text\"'")
+        json: str,
+        @cli.Command(help: "The run", value_name: "ID")
+        run: str,
+    }
+    /// Leave a letter for a running vigil to deliver
+    Post {
+        @cli.Command(positional: true, help: "The journal's directory")
+        dir: str,
+        @cli.Command(positional: true, help: "The actor")
+        actor: str,
+        @cli.Command(positional: true, help: "The letter as JSON, of the type the actor reads")
+        json: str,
+        @cli.Command(help: "Its id. An actor gets each id once", value_name: "ID")
+        id: str,
+    }
+    /// List what was left and not taken yet. This works while a program is running
+    Offerings {
+        @cli.Command(positional: true, help: "The journal's directory")
+        dir: str,
     }
     /// Record the result of an unfinished step, once you know what really happened
     Settle {
@@ -144,6 +171,28 @@ priv fn tend(c: Cli) needs { std.sys.Fs, std.sys.Random, Ring, std.sys.Clock, st
             with_steps(dir, owner_of(run, actor)?) { l => l.answer(step, value)? }?
             say("$step: answered $json")?
         }
+        .Offer { dir, step, json, run } => {
+            let value = parse(json)?
+            check_dir(dir)?
+            if !strigoi.offer_answer(dir, run, step, value)? { fail Fault { msg: "an answer to '$step' lies there already" } }
+            say("$step: left $json. The run takes it when it gets there")?
+        }
+        .Post { dir, actor, json, id } => {
+            let value = parse(json)?
+            check_dir(dir)?
+            strigoi.offer_letter(dir, actor, id, value)?
+            say("$actor: left letter '$id'")?
+        }
+        .Offerings { dir } => {
+            check_dir(dir)?
+            for o in strigoi.offerings(dir)? {
+                say(match o {
+                    .Answer { run, omen, json } => "$run: $omen: $json"
+                    .Letter { actor, id, json } => "$actor: letter '$id': $json"
+                    .Refused { file } => "unusable: $file"
+                })?
+            }
+        }
         .Settle { dir, step, json, run, actor } => {
             let value = parse(json)?
             with_steps(dir, owner_of(run, actor)?) { l => l.settle(step, value)? }?
@@ -230,7 +279,11 @@ priv fn steps(dir: str, owner: Owner) needs { std.sys.Fs, std.sys.Random, Ring, 
 
 priv fn deeds(dir: str, owner: Owner) -> Vec<strigoi.Deed> needs { std.sys.Fs, std.sys.Random, Ring } fails { strigoi.Halt, Fault } {
     let all = with_steps(dir, owner) { l => l.chronicle()? }?
-    if owner is .Run(run) && all.is_empty() { fail Fault { msg: "no run called '$run'" } }
+    if owner is .Run(run) && all.is_empty() {
+        // It may have a will and no step yet.
+        let known = with_crypt(dir) { c => c.fate(run)?.is_some() }?
+        if !known { fail Fault { msg: "no run called '$run'" } }
+    }
     all
 }
 
@@ -338,7 +391,7 @@ priv fn explain(h: strigoi.Halt) -> str {
         .Finished(name) => "'$name' has its result, which stays"
         .Corrupt(name) => "a record of '$name' can't be read"
         .Sealed => "the journal is encrypted and STRIGOI_KEY isn't its key, or it isn't encrypted and STRIGOI_KEY is set"
-        .Store(.Locked) => "the journal is in use: stop the process that holds it first"
+        .Store(.Locked) => "the journal is in use: stop the process that holds it first, or leave an answer with 'offer'"
         _ => "$h"
     }
 }

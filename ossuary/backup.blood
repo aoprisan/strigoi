@@ -110,7 +110,9 @@ pub fn attempt(o: Order, run: str) -> End needs { std.sys.Fs, std.sys.Clock, std
 
 priv fn back_up(mut l: strigoi.Life, o: Order, run: str) -> End needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, Vault } fails { strigoi.Halt, Fault } {
     let archive = std.path.join(o.work, "$run.tar")
-    let plan = strigoi.step(mut l, "plan", .Retry) { => Plan { src: o.src.clone(), copies: o.copies, part: o.part } }?
+    let wish = Plan { src: o.src.clone(), copies: o.copies, part: o.part }
+    // Until 0.6 the plan was a step, and a run from then still has it as one.
+    let plan = if l.molt("the plan is a will")? { l.will(wish)? } else { strigoi.step(mut l, "plan", .Retry) { => wish.clone() }? }
 
     // From here on the source doesn't matter. Only this archive does.
     let packed = strigoi.step(mut l, "pack", .Retry) { =>
@@ -155,7 +157,7 @@ priv fn back_up(mut l: strigoi.Life, o: Order, run: str) -> End needs { std.sys.
 
 priv fn may_delete(mut l: strigoi.Life, old: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt } {
     let until = std.time.Timestamp { ns: std.sys.Clock.wall().ns + std.time.seconds(ANSWER_HOURS * 3_600).ns }
-    strigoi.omen_until<bool>(mut l, "delete old ones", "Delete ${std.text.join(old, ", ")}?", until, false)?
+    strigoi.omen_until<bool>(mut l, QUESTION, "Delete ${std.text.join(old, ", ")}?", until, false)?
 }
 
 /// All but the newest `copies`. The names are dates, so they sort by age.
@@ -205,11 +207,21 @@ priv fn persist<T: std.Json>(mut l: strigoi.Life, name: str, op: () -> Result<T,
     end?
 }
 
-/// Answers the question of `run`.
-pub fn answer(work: str, run: str, yes: bool) needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt } {
-    let l = strigoi.rise(journal_of(work), run)?
+const QUESTION: str = "delete old ones"
+
+/// Answers the question of `run`. While a backup is at work the answer is only left for it, and this
+/// returns false.
+pub fn answer(work: str, run: str, yes: bool) -> bool needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt, Fault } {
+    let l = try { strigoi.rise(journal_of(work), run)? } catch {
+        strigoi.Halt.Store(.Locked) => {
+            if !strigoi.offer_answer(journal_of(work), run, QUESTION, yes)? { fail Fault { msg: "an answer lies there already" } }
+            return false
+        }
+        _ => ?
+    }
     defer strigoi.Life.rest(move l)?
-    l.answer("delete old ones", yes)?
+    l.answer(QUESTION, yes)?
+    true
 }
 
 /// Checks a backup against its checksum, then unpacks it into `dest`. Returns the number of files.

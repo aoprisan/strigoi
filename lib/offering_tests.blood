@@ -1,0 +1,348 @@
+namespace strigoi
+
+/// Asks "go?", waiting `patience` seconds for an answer.
+priv fn approve(patience: i64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    l.linger(std.time.seconds(patience))
+    omen<bool>(mut l, "go", "Shall we?")?
+}
+
+priv fn lying() -> u64 needs { std.sys.Fs } fails { Halt } { offerings("/journal")?.len() }
+
+/// Someone outside who leaves something once this many seconds have been slept.
+priv layer Clock.Visitor(after: i64, what: str): std.sys.Clock needs { std.sys.Clock, std.sys.Fs } {
+    fn sleep(d: std.time.Duration) {
+        std.sys.Clock.sleep(d)
+        if std.sys.Clock.wall().ns < std.time.seconds(after).ns { return }
+        let _ = try {
+            match what {
+                "answer" => { let _ = offer_answer("/journal", "run", "go", true)? }
+                "letter" => offer_letter("/crypt", "igor", "7", 5u64)?
+                _ => {}
+            }
+        }
+    }
+    ..
+}
+
+test "an answer can be left while the journal is in use, and the next life takes it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert (try approve(0)) == .Err(.Awaiting("go"))
+        {
+            let l = rise("/journal", "other")?
+            defer Life.rest(move l)?
+            assert offer_answer("/journal", "run", "go", true)?
+            // The first one lies there still.
+            assert !offer_answer("/journal", "run", "go", false)?
+        }
+        assert offerings("/journal")? == [.Answer { run: "run", omen: "go", json: "true" }]
+        assert approve(0)?
+        assert lying()? == 0
+        // Recorded, not read again.
+        assert offer_answer("/journal", "run", "go", false)?
+        assert approve(0)?
+        assert lying()? == 0
+    }
+}
+
+test "a life that lingers takes an answer as it comes" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        provide { Clock.Visitor(40, "answer") } { assert approve(60)? }
+        assert std.sys.Clock.wall().ns == std.time.seconds(40).ns
+    }
+}
+
+test "a life lingers no longer than told" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        provide { Clock.Visitor(61, "answer") } { assert (try approve(60)) == .Err(.Awaiting("go")) }
+        assert std.sys.Clock.wall().ns == std.time.seconds(60).ns
+    }
+}
+
+priv fn approve_until(patience: i64, deadline: i64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    l.linger(std.time.seconds(patience))
+    omen_until(mut l, "go", "Shall we?", std.time.Timestamp { ns: deadline }, false)?
+}
+
+test "lingering ends at the deadline" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert !approve_until(60, 2_500_000_000)?
+        assert std.sys.Clock.wall().ns == 2_500_000_000
+    }
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clock.Visitor(2, "answer") } {
+        assert approve_until(60, 9_000_000_000)?
+    }
+}
+
+test "an answer from before the question is thrown away" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let l = rise("/journal", "run")?
+        Life.rest(move l)?
+        assert offer_answer("/journal", "run", "go", true)?
+        assert (try approve(0)) == .Err(.Awaiting("go"))
+        assert lying()? == 0
+        // Asked anew, it takes a new answer.
+        assert offer_answer("/journal", "run", "go", true)?
+        assert approve(0)?
+        assert offer_answer("/journal", "run", "go", true)?
+        let l = rise("/journal", "run")?
+        l.clear("go") catch { _ => assert false }
+        Life.rest(move l)?
+        assert (try approve(0)) == .Err(.Awaiting("go"))
+    }
+}
+
+test "an answer that can't be used is set aside, and a better one is taken" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert (try approve(0)) == .Err(.Awaiting("go"))
+        assert offer_answer("/journal", "run", "go", "yes")?
+        assert (try approve(0)) == .Err(.Awaiting("go"))
+        assert offerings("/journal")?[0] is .Refused { .. }
+        // Cut off, as by a copy that went wrong.
+        std.sys.Fs.write(answer_path("/journal", run_root("run"), "go"), std.bytes.of_str("{\"to\""))?
+        assert (try approve(0)) == .Err(.Awaiting("go"))
+        std.sys.Fs.write(answer_path("/journal", run_root("run"), "go"), Vec.filled<u8>(OFFER_LIMIT + 1, 0x31))?
+        assert (try approve(0)) == .Err(.Awaiting("go"))
+        assert lying()? == 1
+        assert offer_answer("/journal", "run", "go", true)?
+        assert approve(0)?
+    }
+}
+
+test "offers reach a child's omen by its full name, and keep runs apart" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        for _ in 0u64..2u64 {
+            let l = rise("/journal", "run")?
+            defer Life.rest(move l)?
+            let end = try child(mut l, "inner") { l => omen<u64>(mut l, "how many", "?")? }
+            if end == .Ok(3) { return }
+            assert end == .Err(.Awaiting("inner/how many"))
+            assert offer_answer("/journal", "ru", "inner/how many", 4u64)?
+            assert offer_answer("/journal", "run", "how many", 5u64)?
+            assert offer_answer("/journal", "run", "inner/how many", 3u64)?
+        }
+        assert false
+    }
+}
+
+test "nothing can be left where there is no journal" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert (try offer_answer("/nowhere", "run", "go", true)) == .Err(.Store(.NotFound))
+        assert !std.sys.Fs.exists("/nowhere")?
+        assert offerings("/nowhere")?.is_empty()
+    }
+}
+
+priv fn add_up(patience: i64) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let c = Crypt.open("/crypt")?
+    defer Crypt.seal(move c)?
+    c.linger(std.time.seconds(patience))
+    c.vigil() { c, name => c.wake(name, 0u64) { _n, sum, m: u64 => sum * 10 + m }? }?
+    c.look<u64>("igor")? ?? 0
+}
+
+test "offered letters are delivered in order, each id once" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert add_up(0)? == 0
+        for (id, m) in [("a", 1u64), ("b", 2u64), ("a", 9u64)] {
+            offer_letter("/crypt", "igor", id, m)?
+            std.sys.Clock.Test.advance(std.time.seconds(1))
+        }
+        assert offerings("/crypt")?.len() == 3
+        assert add_up(0)? == 12
+        assert offerings("/crypt")?.is_empty()
+        offer_letter("/crypt", "igor", "b", 9u64)?
+        assert add_up(0)? == 12
+    }
+}
+
+test "a vigil that lingers waits for letters, anew after each" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        provide { Clock.Visitor(90, "letter") } { assert add_up(100)? == 5 }
+        assert std.sys.Clock.wall().ns == std.time.seconds(190).ns
+    }
+}
+
+test "a letter that is left wakes a vigil waiting for a later one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        {
+            let c = Crypt.open("/crypt")?
+            defer Crypt.seal(move c)?
+            let _ = c.send_at("igor", "late", std.time.Timestamp { ns: std.time.seconds(300).ns }, 1u64)?
+        }
+        provide { Clock.Visitor(90, "letter") } { assert add_up(0)? == 51 }
+        assert std.sys.Clock.wall().ns == std.time.seconds(300).ns
+    }
+}
+
+/// Wherever the power fails, an answer that was left is there or being used, and it is used as it was.
+priv layer Target.Offer: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, World } {
+    fn setup() fails { std.sys.IoError } {
+        World.reset()
+        if (try approve(0)) != .Err(.Awaiting("go")) { fail std.sys.io(.Invalid, "/journal") }
+    }
+    fn run() fails { std.sys.IoError } {
+        let _ = offer_answer("/journal", "run", "go", true) catch { _ => fail std.sys.io(.Invalid, "/journal") }
+        World.note_returned()
+        let _ = approve(0) catch { _ => fail std.sys.io(.Invalid, "/journal") }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        match (try approve(0)) {
+            .Ok(yes) => yes && (try lying()) == .Ok(0)
+            .Err(.Awaiting(_)) => World.returned() == 0 && (try lying()) == .Ok(0)
+            .Err(_) => false
+        }
+    }
+}
+
+test "an offered answer survives a power cut at any write" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Offer } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 0
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}
+
+/// Wherever the power fails, a letter that was left arrives once.
+priv layer Target.Post: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, World } {
+    fn setup() fails { std.sys.IoError } {
+        World.reset()
+        let _ = add_up(0) catch { _ => fail std.sys.io(.Invalid, "/crypt") }
+    }
+    fn run() fails { std.sys.IoError } {
+        offer_letter("/crypt", "igor", "a", 7u64) catch { _ => fail std.sys.io(.Invalid, "/crypt") }
+        World.note_returned()
+        let _ = add_up(0) catch { _ => fail std.sys.io(.Invalid, "/crypt") }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        let sum = try add_up(0)
+        let fine = sum == .Ok(7) || sum == .Ok(0) && World.returned() == 0
+        fine && (try add_up(0)) == sum && (try offerings("/crypt")) == .Ok([])
+    }
+}
+
+test "an offered letter survives a power cut at any write" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Post } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 0
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}
+
+priv fn forget_all() needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let c = Crypt.open("/crypt")?
+    defer Crypt.seal(move c)?
+    let _ = c.forget_ids(std.time.seconds(0))?
+}
+
+test "forgetting ids doesn't let a letter in twice that was delivered but not removed" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        assert add_up(0)? == 0
+        {
+            // As if the vigil had died between the two.
+            let c = Crypt.open("/crypt")?
+            defer Crypt.seal(move c)?
+            let _ = c.send("igor", "a", 7u64)?
+        }
+        offer_letter("/crypt", "igor", "a", 7u64)?
+        assert add_up(0)? == 7
+        offer_letter("/crypt", "igor", "a", 7u64)?
+        std.sys.Clock.Test.advance(std.time.seconds(1))
+        forget_all()?
+        assert offerings("/crypt")?.is_empty()
+        assert add_up(0)? == 7
+    }
+}
+
+/// Wherever the power fails after an id was forgotten, its letter doesn't come back.
+priv layer Target.Forgotten: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock } {
+    fn setup() fails { std.sys.IoError } {
+        try {
+            let _ = add_up(0)?
+            offer_letter("/crypt", "igor", "a", 7u64)?
+        } catch { _ => fail std.sys.io(.Invalid, "/crypt") }
+    }
+    fn run() fails { std.sys.IoError } {
+        try {
+            let _ = add_up(0)?
+            // An id from this very moment isn't old.
+            std.sys.Clock.sleep(std.time.seconds(1))
+            forget_all()?
+        } catch { _ => fail std.sys.io(.Invalid, "/crypt") }
+    }
+    fn verify() -> bool fails { std.sys.IoError } { (try add_up(0)) == .Ok(7) && (try add_up(0)) == .Ok(7) }
+}
+
+test "a forgotten letter doesn't come back after a power cut at any write" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, Target.Forgotten } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 0
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}
+
+@derive(Eq, Show, std.Json)
+priv struct Wish { priv kw: u64, priv site: str }
+
+priv fn wished(kw: u64) -> Wish needs { std.sys.Fs } fails { Halt } {
+    let l = rise("/journal", "run")?
+    defer Life.rest(move l)?
+    l.will(Wish { kw, site: "Cluj" })?
+}
+
+test "the first will counts, and shows the run before its first step" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        {
+            let l = rise("/journal", "run")?
+            defer Life.rest(move l)?
+            assert l.last_will<Wish>()?.is_none()
+        }
+        assert wished(50)?.kw == 50
+        assert wished(70)? == Wish { kw: 50, site: "Cluj" }
+        {
+            let c = Crypt.open("/journal")?
+            defer Crypt.seal(move c)?
+            assert c.restless()? == ["run"]
+        }
+        let l = rise("/journal", "run")?
+        defer Life.rest(move l)?
+        assert l.last_will<Wish>()? == .Some(Wish { kw: 50, site: "Cluj" })
+        assert l.steps()?.is_empty()
+        assert (try l.last_will<u64>()) == .Err(.Corrupt("will"))
+        // A child has one of its own, and it changes nobody's place.
+        assert child(mut l, "inner") { l => l.will(3u64)? }? == 3
+        assert step(mut l, "a", .Once) { => 1u64 }? == 1
+        assert l.last_will<Wish>()?.is_some()
+        assert (try l.will(std.f64.NAN)) is .Err(_)
+        l.amen()?
+        assert l.last_will<Wish>()?.is_some()
+    }
+}
+
+test "a will that can't be read back isn't recorded" {
+    provide { std.sys.MemFs } {
+        let l = rise("/journal", "run")?
+        defer Life.rest(move l)?
+        assert (try l.will(std.f64.NAN)) == .Err(.Corrupt("will"))
+        assert l.will(1.5f64)? == 1.5f64
+    }
+}
+
+test "burying a run takes its will along" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let _ = wished(50)?
+        {
+            let c = Crypt.open("/journal")?
+            defer Crypt.seal(move c)?
+            c.bury("run")?
+            assert c.runs()?.is_empty()
+        }
+        assert wished(70)?.kw == 70
+    }
+}

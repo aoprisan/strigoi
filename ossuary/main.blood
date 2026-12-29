@@ -2,7 +2,7 @@
 namespace ossuary
 
 @derive(cli.Command)
-@cli.Command(name: "ossuary", version: "0.5.0")
+@cli.Command(name: "ossuary", version: "0.6.0")
 priv enum Cli {
     /// Go on with unfinished backups, then make today's
     Keep {
@@ -60,8 +60,11 @@ priv fn work(c: Cli) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fa
         }
         .Answer { work, run, answer: said } => {
             if said != "yes" && said != "no" { fail Fault { msg: "answer yes or no" } }
-            answer(work, run, said == "yes")?
-            say("$run: $said. The next 'keep' acts on it")
+            if answer(work, run, said == "yes")? {
+                say("$run: $said. The next 'keep' acts on it")
+            } else {
+                say("$run: $said. A backup is at work, so it was left for it")
+            }
         }
         .List { store } => {
             let all = provide { Vault.Folder(store.clone()) } { Vault.list()? }

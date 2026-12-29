@@ -1,0 +1,36 @@
+// Signs of life while strigoi waits, for whoever watches the process.
+namespace strigoi
+
+/// Tells whoever watches this process that it is alive. Provide a layer of your own that does what your
+/// watchdog listens for, or [[strigoi.Heart.File]].
+pub shareable service Heart { fn beat() }
+
+/// Sets the time of the file `path` to now, and creates it if need be. A liveness probe can look how old
+/// it is. If that fails, there is nobody to tell but the probe, which then sees an old file.
+pub layer Heart.File(path: str): Heart needs { std.sys.Fs } {
+    fn beat() {
+        if (try std.sys.Fs.exists(path)) != .Ok(true) { let _made = (try std.sys.Fs.write(path, [])).is_ok() }
+        let _seen = (try std.sys.Fs.set_times(path, .Now, .Now)).is_ok()
+    }
+}
+
+/// The clock below it, but a sleep beats: when it starts, every `every`, and when it is over. All waits
+/// in strigoi go through the clock they are given, so inside this [[strigoi.sleep_until]],
+/// [[strigoi.haunt]], [[strigoi.Crypt.vigil]] and whatever lingers give signs of life.
+///
+/// They come from the loop that waits, not from a thread of its own, so a process that hangs goes quiet.
+/// The work of a step is yours: beat there yourself if it takes long.
+pub layer Beating(every: std.time.Duration): std.sys.Clock needs { std.sys.Clock, Heart } {
+    fn sleep(d: std.time.Duration) {
+        // Counting slices would drift: each one takes a little longer than it should.
+        let end = std.sys.Clock.now() + (if d.ns < 0 { 0 } else { d.ns.to_u64() })
+        let slice: u64 = if every.ns < 1_000_000 { 1_000_000 } else { every.ns.to_u64() }
+        while true {
+            Heart.beat()
+            let now = std.sys.Clock.now()
+            if now >= end { return }
+            std.sys.Clock.sleep(std.time.Duration { ns: std.num.min(end - now, slice).to_i64() })
+        }
+    }
+    ..
+}
