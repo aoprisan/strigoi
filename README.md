@@ -35,11 +35,11 @@ Run it twice: the second run prints the receipt without charging again.
 Add this to `package.blood`, then run `blood pkg lock`:
 
 ```blood
-deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.6.0", path: "lib" }, caps: [.Fs, .Clock, .Random] }]
+deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.7.0", path: "lib" }, caps: [.Fs, .Clock, .Random] }]
 grants: [Grant { via: ["strigoi", "kv"], caps: [.Fs] }]
 ```
 
-Your package's own `caps` must include those three. `.Random` is only used for [encrypted journals](#encrypted-journals). strigoi needs Blood 0.0.26, whose `kv` rejects table files that 0.0.25 wrote: finish what is open in an old journal before you upgrade.
+Your package's own `caps` must include those three. `.Random` is only used for [encrypted journals](#encrypted-journals). strigoi needs Blood 0.0.26, which [can't open every older journal](#upgrading).
 
 ## Undead actors
 
@@ -389,8 +389,17 @@ A step's own work is yours: if it takes long, give the signs from in there.
 - Keys from `l.key` use Blood's unaudited SHA-256. They are for spotting repeats, not for security.
 - The journal format can change in any version before 1.0.
 - Offerings from a power cut or a kill in the middle of leaving one can stay behind as files that nothing reads. They do no harm.
-- 0.6 opens journals written by any earlier version. Steps recorded before 0.4 have no times.
-- Don't go back to an older version with a journal that a later one has opened. 0.5 and older ignore a will and go on with whatever settings they were started with. Before 0.4, strigoi doesn't know that a run was given up and would carry on with it. 0.1 doesn't record how much was acknowledged, so the later version could cut off results after a torn write.
+- Steps recorded before 0.4 have no times.
+
+### Upgrading
+
+0.7 needs Blood 0.0.26, and that Blood can't read the table files (`sst-*.sst`) of earlier ones. A journal gets its first table file after about 8 MB.
+
+- **Without a table file**, 0.7 opens journals written by any earlier version.
+- **With one**, it halts with `Store(.Corrupt)` and leaves the journal as it was. Finish its runs with the version that wrote it, then start with an empty directory.
+- **An empty journal knows of no earlier run.** Don't raise a finished run in it again under the same name, or its steps happen a second time.
+
+Don't go back to an older version with a journal that a later one has opened. 0.5 and older ignore a will and go on with whatever settings they were started with. Before 0.4, strigoi doesn't know that a run was given up and would carry on with it. 0.1 doesn't record how much was acknowledged, so the later version could cut off results after a torn write.
 
 ## Development
 
