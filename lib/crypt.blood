@@ -376,6 +376,9 @@ pub fn Crypt.forget_ids(mut c: Crypt, older: std.time.Duration) -> u64 needs { s
 /// If `serve` fails, the vigil ends with that error. To let the others go on, catch it in `serve`,
 /// [[strigoi.Crypt.stake]] the letter and return true. If `serve` returns false for an actor it
 /// doesn't know, the vigil fails with `Halt.Unknown`.
+///
+/// While it sleeps, whoever watches this process for signs of life hears nothing: see "Waiting under a
+/// watchdog" in the README.
 pub fn Crypt.vigil(mut c: Crypt, serve: (mut Crypt, str) -> bool fails E) needs { std.sys.Fs, std.sys.Clock } fails { Halt, E } {
     while true {
         let woke = false
