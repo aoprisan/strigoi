@@ -168,12 +168,13 @@ priv layer Target.Many: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock
 }
 
 /// The standard sweep tries 16 crashes per cut. That is too few to tear the log and lose the mark in
-/// the same crash, which is what the syncs of the mark are for. So this tries far more. Returns the
-/// cuts it made, or the first one that lost something.
-priv fn deep_sweep(seeds: u64) -> Result<u64, (u64, u64)> needs { std.sim.Disk, std.sim.CutSweepTarget } fails { std.sys.IoError } {
+/// the same crash, which is what the syncs of the mark are for. So this tries far more: 50 for each
+/// `quarter`, and every quarter is a test of its own, so that they run side by side. Returns the cuts
+/// it made, or the first one that lost something.
+priv fn deep_sweep(quarter: u64) -> Result<u64, (u64, u64)> needs { std.sim.Disk, std.sim.CutSweepTarget } fails { std.sys.IoError } {
     let cut: u64 = 1
     while true {
-        for seed in 0u64..seeds {
+        for seed in quarter * 50..(quarter + 1) * 50 {
             let _ = std.sim.Disk.run(std.sim.SimOp.Reset)?
             std.sim.CutSweepTarget.setup()?
             let _ = std.sim.Disk.run(std.sim.SimOp.Cut { at: cut, before: false })?
@@ -188,10 +189,24 @@ priv fn deep_sweep(seeds: u64) -> Result<u64, (u64, u64)> needs { std.sim.Disk, 
     .Ok(cut)
 }
 
-test "no step that returned is lost, even if the log tears and the mark is lost" {
-    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Many } {
-        let end = deep_sweep(200)?
-        assert end.err() == .None
-        assert (end.ok() ?? 0) > 40
-    }
+priv fn deep_sweep_holds(quarter: u64) needs { std.sim.Disk, std.sim.CutSweepTarget } fails { std.sys.IoError } {
+    let end = deep_sweep(quarter)?
+    assert end.err() == .None
+    assert (end.ok() ?? 0) > 40
+}
+
+test "no step that returned is lost, even if the log tears and the mark is lost (1 of 4)" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Many } { deep_sweep_holds(0)? }
+}
+
+test "no step that returned is lost, even if the log tears and the mark is lost (2 of 4)" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Many } { deep_sweep_holds(1)? }
+}
+
+test "no step that returned is lost, even if the log tears and the mark is lost (3 of 4)" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Many } { deep_sweep_holds(2)? }
+}
+
+test "no step that returned is lost, even if the log tears and the mark is lost (4 of 4)" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Many } { deep_sweep_holds(3)? }
 }
