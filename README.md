@@ -36,10 +36,10 @@ Add this to `package.blood`, then run `blood pkg lock`:
 
 ```blood
 deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.7.0", path: "lib" }, caps: [.Fs, .Clock, .Random] }]
-grants: [Grant { via: ["strigoi", "kv"], caps: [.Fs] }]
+grants: [Grant { source: .Blood, via: ["strigoi", "kv"], caps: [.Fs] }]
 ```
 
-Your package's own `caps` must include those three. `.Random` is only used for [encrypted journals](#encrypted-journals). strigoi needs Blood 0.0.26, which [can't open every older journal](#upgrading).
+Your package's own `caps` must include those three. `.Random` is only used for [encrypted journals](#encrypted-journals). strigoi needs Blood 0.0.27, which [can't open every older journal](#upgrading).
 
 ## Undead actors
 
@@ -393,7 +393,7 @@ A step's own work is yours: if it takes long, give the signs from in there.
 
 ### Upgrading
 
-0.7 needs Blood 0.0.26, and that Blood can't read the table files (`sst-*.sst`) of earlier ones. A journal gets its first table file after about 8 MB.
+0.7 needs Blood 0.0.26 or 0.0.27, and neither can read the table files (`sst-*.sst`) of earlier ones. A journal gets its first table file after about 8 MB. From 0.0.26 to 0.0.27 nothing changes: each opens the journals of the other, also with table files.
 
 - **Without a table file**, 0.7 opens journals written by any earlier version.
 - **With one**, it halts with `Store(.Corrupt)` and leaves the journal as it was. Finish its runs with the version that wrote it, then start with an empty directory.

@@ -14,7 +14,7 @@ jobs:
         with:
           persist-credentials: false
       # Installs the compiler that workspace.blood pins.
-      - uses: anomalyco/blood/.github/actions/setup-blood@5e39bf1df33b6f948a10ad29dc8060682bf0233d # v0.0.26
+      - uses: anomalyco/blood/.github/actions/setup-blood@635fdfc3b31d20361847ba01d5da6d3fd8193937 # v0.0.27
       - run: sudo apt-get update && sudo apt-get install -y just
       - run: blood pkg fetch
       - run: just check
