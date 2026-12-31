@@ -212,6 +212,8 @@ pub fn Crypt.collect(mut c: Crypt) -> u64 needs { std.sys.Fs, std.sys.Clock } fa
             continue
         }
         if deliver(mut c, offer.to, offer.name, std.bytes.of_str(offer.json))? { count += 1 }
+        // The file is all there is of it until then.
+        settle_journal(mut c.night.life.db)?
         unlay(dir, path)?
     }
     count

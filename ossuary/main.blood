@@ -2,7 +2,7 @@
 namespace ossuary
 
 @derive(cli.Command)
-@cli.Command(name: "ossuary", version: "0.7.4")
+@cli.Command(name: "ossuary", version: "0.8.0")
 priv enum Cli {
     /// Go on with unfinished backups, then make today's
     Keep {
