@@ -1,6 +1,6 @@
 Package {
     name: "harrow"
-    version: "0.7.3"
+    version: "0.7.4"
     entry: "harrow.main"
     caps: [.Fs, .Env, .Stdio, .Clock, .Random]
     deps: [Dep { name: "strigoi", caps: [.Fs, .Clock, .Random] }]

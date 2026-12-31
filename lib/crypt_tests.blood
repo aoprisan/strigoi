@@ -582,3 +582,50 @@ test "every wait goes through the clock it is given" {
         assert World.sends() == 90
     }
 }
+
+/// Counts in `World` how often a file is read.
+priv layer Fs.Counted: std.sys.Fs needs { std.sys.Fs, World } {
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        World.send()
+        std.sys.Fs.read_at(fd, at, len, mut into)?
+    }
+    ..
+}
+
+test "a mailbox that many letters went through is as quick as a new one" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, FakeWorld } {
+        provide { Fs.Counted } {
+            let c = Crypt.open("/crypt")?
+            defer Crypt.seal(move c)?
+            // Three table files, so the marks of the deleted letters are on disk.
+            for i in 0..3000u64 {
+                let _ = c.send("scribe", "$i", std.text.repeat("x", 4000))?
+                assert c.wake("scribe", 0u64) { _, n, _m: str => n + 1 }?
+            }
+            assert c.look<u64>("scribe")? == .Some(3000)
+            let before = World.sends()
+            for _ in 0..10 { assert c.stirs_at("scribe")?.is_none() }
+            let each = (World.sends() - before) / 10
+            assert each < 200
+        }
+    }
+}
+
+test "a letter that is put back is found, however far the mailbox has come" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        std.sys.Clock.Test.advance(std.time.seconds(100))
+        for id in ["a", "b", "c"] { let _ = c.send("scribe", id, id)? }
+        let first = c.stake("scribe")?
+        while wake_scribe(mut c)? {}
+        let _ = c.send_at("scribe", "dated", at(50), "d")?
+        while wake_scribe(mut c)? {}
+        assert c.look<str>("scribe")? == .Some("bcd")
+        c.unstake("scribe", first)?
+        let _ = c.send("scribe", "e", "e")?
+        while wake_scribe(mut c)? {}
+        assert c.look<str>("scribe")? == .Some("bcdae")
+        assert !wake_scribe(mut c)?
+    }
+}
