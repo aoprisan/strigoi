@@ -35,7 +35,7 @@ Run it twice: the second run prints the receipt without charging again.
 Add this to `package.blood`, then run `blood pkg lock`:
 
 ```blood
-deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.7.3", path: "lib" }, caps: [.Fs, .Clock, .Random] }]
+deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.7.4", path: "lib" }, caps: [.Fs, .Clock, .Random] }]
 grants: [Grant { source: .Blood, via: ["strigoi", "kv"], caps: [.Fs] }]
 ```
 
@@ -395,6 +395,7 @@ A step's own work is yours: if it takes long, give the signs from in there.
 
 0.7 needs Blood 0.0.26, 0.0.27 or 0.0.28, and none of them can read the table files (`sst-*.sst`) of earlier ones. A journal gets its first table file after about 8 MB. From 0.0.26 to 0.0.27 and from there to 0.0.28 nothing changes: each opens the journals of the other, also with table files.
 
+- **Until 0.7.3** an actor was slower the more letters had been through its mailbox since `kv` last merged its tables. Nothing has to be converted.
 - **Until 0.7.2** every state or result of 1 KB and more went into a blob file (`blob-*.b2b`), and those never went away. 0.7.3 makes none, and gives back the old ones bit by bit: after every 8 MB written it looks which blob files are at least half dead, once `kv` has merged the tables that pointed to them. What is alive and never written again stays in its blob file. 0.7.2 opens its journals as well.
 - **Without a table file**, 0.7 opens journals written by any earlier version.
 - **With one**, it halts with `Store(.Corrupt)` and leaves the journal as it was. Finish its runs with the version that wrote it, then start with an empty directory.

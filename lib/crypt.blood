@@ -18,6 +18,8 @@ pub linear struct Night {
     /// The question that this letter closes, if it is an answer or a silence.
     priv closes: Option<str>
     priv asks: Vec<Ask>
+    /// Where the search for each actor's next letter begins: see [[strigoi.Crypt.head]].
+    priv begins: Map<str, u64>
     /// This letter's number, which no other letter of this actor has.
     priv number: u64
 }
@@ -71,7 +73,7 @@ pub fn Crypt.open_sealed(dir: str, key: Key) -> Crypt needs { std.sys.Fs, std.sy
 }
 
 priv fn crypt_in(move db: Journal, dir: str) -> Crypt {
-    Crypt { night: Night { life: idle_life(move db, dir), actor: "", out: [], asked_by: .None, closes: .None, asks: [], number: 0 } }
+    Crypt { night: Night { life: idle_life(move db, dir), actor: "", out: [], asked_by: .None, closes: .None, asks: [], number: 0, begins: Map.new() } }
 }
 
 /// Closes the crypt. The actors keep.
@@ -312,6 +314,8 @@ pub fn Crypt.unstake(mut c: Crypt, actor: str, number: u64) needs { std.sys.Fs }
     let batch = kv.WriteBatch.new()
     batch.put(mail_key(actor, "mail", slot), raw)
     batch.delete(mail_key(actor, "staked", slot))
+    // It may come before the letter that is first now.
+    let _ = c.night.begins.remove(actor)
     c.commit(batch)?
 }
 
@@ -540,15 +544,32 @@ priv fn Crypt.first(mut c: Crypt, actor: str) -> Option<Slot> needs { std.sys.Fs
     c.head(actor)?
 }
 
+/// For how many actors we remember where their mailbox begins.
+const REMEMBERED: u64 = 10_000
+
 /// The first letter in the mailbox.
+///
+/// kv keeps a mark for every deleted letter until it merges its tables, and a search from the start of a
+/// busy mailbox goes over all of them, thousands for one letter. So we begin where the last search
+/// ended. Letters without a date are first and numbered in the order they come, so before the first one
+/// there will never be another, unless [[strigoi.Crypt.unstake]] puts one back.
 priv fn Crypt.head(mut c: Crypt, actor: str) -> Option<Slot> needs { std.sys.Fs } fails { Halt } {
     let prefix = actor_key(actor, "mail")
+    let from = mail_key(actor, "mail", Slot { due: 0, seq: c.night.begins.lookup(actor) ?? 0 })
+    // Past every letter: no date begins with this byte, up to the year 2262.
+    let to = std.bytes.Bytes.new()
+    to.push_bytes(prefix)
+    to.push_byte(0xFF)
     let found: Option<Slot> = .None
-    let _ = c.night.life.db.db.scan_prefix_each_while(prefix, { k, _ =>
+    let _ = c.night.life.db.db.scan_each_while(.Some(from), .Some(to.view_of()), { k, _ =>
         let r = std.bytes.Reader.new(k[prefix.len()..])
         found = take_slot(mut r)
         false
     }) catch { e => fail Halt.Store(e) }
+    if found is .Some(slot) && slot.due == 0 {
+        if c.night.begins.len() >= REMEMBERED && !c.night.begins.contains(actor) { c.night.begins = Map.new() }
+        let _ = c.night.begins.insert(actor.clone(), slot.seq)
+    }
     found
 }
 
