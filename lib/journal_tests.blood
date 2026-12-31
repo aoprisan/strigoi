@@ -210,3 +210,53 @@ test "no step that returned is lost, even if the log tears and the mark is lost 
 test "no step that returned is lost, even if the log tears and the mark is lost (4 of 4)" {
     provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Many } { deep_sweep_holds(3)? }
 }
+
+priv fn bytes_on_disk() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u64 = 0
+    for e in std.sys.Fs.list("/journal")? { n += std.sys.Fs.stat("/journal/${e.name}")?.len }
+    n
+}
+
+test "an actor whose state is replaced again and again takes no more room for it" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let c = Crypt.open("/journal")?
+        defer Crypt.seal(move c)?
+        // 60 MB in all, of which 200 KB are alive.
+        for i in 0..300u64 {
+            let _ = c.send("a", "$i", i)?
+            let _ = c.wake("a", "") { _n, _s: str, m: u64 => std.text.repeat("${m % 10}", 200_000) }?
+        }
+        assert c.look<str>("a")? == .Some(std.text.repeat("9", 200_000))
+        // The log and the tables that are not merged yet.
+        assert bytes_on_disk()? < 50_000_000
+    }
+}
+
+test "a journal with blobs from an earlier version keeps what is alive and gives the rest back" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let key = std.bytes.of_str("z-kept")
+        {
+            // As 0.7.2 opened it.
+            let db = kv.KvDb.open_with("/journal", kv.Config { durability: .Stable })?
+            defer kv.KvDb.close(move db)?
+            db.put(key, Vec.filled<u8>(300_000, 7))?
+            for i in 0..100u64 {
+                db.put(std.bytes.of_str("z-old"), Vec.filled<u8>(300_000, i.to_u8()))?
+                if i % 20 == 19 { db.flush()? }
+            }
+            assert db.stats().blob_bytes > 1_000_000
+        }
+        let j = open_journal("/journal")?
+        defer { let _ = try close_journal(move j) }
+        // A blob counts as alive until the tables that point to it are merged, so this takes several of them.
+        for i in 0..200u64 {
+            let batch = kv.WriteBatch.new()
+            batch.put(std.bytes.of_str("z-old"), Vec.filled<u8>(300_000, i.to_u8()))
+            write_journal(mut j, batch)?
+        }
+        // What is alive is alone in its file now.
+        assert j.db.stats().blob_bytes < 400_000
+        assert read_journal(mut j, key)? == .Some(Vec.filled<u8>(300_000, 7))
+        assert read_journal(mut j, std.bytes.of_str("z-old"))? == .Some(Vec.filled<u8>(300_000, 199))
+    }
+}

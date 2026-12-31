@@ -35,7 +35,7 @@ Run it twice: the second run prints the receipt without charging again.
 Add this to `package.blood`, then run `blood pkg lock`:
 
 ```blood
-deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.7.2", path: "lib" }, caps: [.Fs, .Clock, .Random] }]
+deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.7.3", path: "lib" }, caps: [.Fs, .Clock, .Random] }]
 grants: [Grant { source: .Blood, via: ["strigoi", "kv"], caps: [.Fs] }]
 ```
 
@@ -380,7 +380,7 @@ A step's own work is yours: if it takes long, give the signs from in there.
 - **No secrets.** Step results are stored as plain JSON, unless the journal is [encrypted](#encrypted-journals), and that is unaudited.
 - One process per journal directory, and one step or letter at a time. No distributed workers and no web UI.
 - Results must survive a trip through JSON. A NaN or infinite float doesn't: the step finishes, but the next life halts with `Corrupt`.
-- A journal grows until you bury finished runs, one by one with `bury` or all the old ones with [`autumn`](#autumn). A buried run's id starts over: its steps run again. The ids of letters stay until you forget them with `forget_ids` or the sexton.
+- A journal grows until you bury finished runs, one by one with `bury` or all the old ones with [`autumn`](#autumn). A buried run's id starts over: its steps run again. The ids of letters stay until you forget them with `forget_ids` or the sexton. What an actor's state was before its last letter takes no room for long: a journal of some MB can be several times as large as what is alive in it, until `kv` merges its tables in the middle of a write. With 200 MB alive, the longest such write took 0.6 seconds.
 - Every write waits for the disk once, and twice if it crosses into another 512-byte sector. A step takes two writes, a sent letter one, and handling a letter one more on top of its steps.
 - `Life.key` inside a letter depends on the actor's name and the letter's number, so two crypts with the same actor names share keys.
 - Waits give no sign of life unless you provide `Beating`. See [Waiting under a watchdog](#waiting-under-a-watchdog).
@@ -395,6 +395,7 @@ A step's own work is yours: if it takes long, give the signs from in there.
 
 0.7 needs Blood 0.0.26, 0.0.27 or 0.0.28, and none of them can read the table files (`sst-*.sst`) of earlier ones. A journal gets its first table file after about 8 MB. From 0.0.26 to 0.0.27 and from there to 0.0.28 nothing changes: each opens the journals of the other, also with table files.
 
+- **Until 0.7.2** every state or result of 1 KB and more went into a blob file (`blob-*.b2b`), and those never went away. 0.7.3 makes none, and gives back the old ones bit by bit: after every 8 MB written it looks which blob files are at least half dead, once `kv` has merged the tables that pointed to them. What is alive and never written again stays in its blob file. 0.7.2 opens its journals as well.
 - **Without a table file**, 0.7 opens journals written by any earlier version.
 - **With one**, it halts with `Store(.Corrupt)` and leaves the journal as it was. Finish its runs with the version that wrote it, then start with an empty directory.
 - **An empty journal knows of no earlier run.** Don't raise a finished run in it again under the same name, or its steps happen a second time.
