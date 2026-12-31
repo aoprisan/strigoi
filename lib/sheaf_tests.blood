@@ -1,0 +1,288 @@
+namespace strigoi
+
+const LETTERS: u64 = 6
+
+/// Hands a letter on to "till", and keeps what makes the write longer than a sector now and then.
+priv fn wake_counter(mut c: Crypt) -> bool needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    c.wake("counter", Book { sum: 0, notes: "" }) { n, s, m: u64 =>
+        n.tell("till", m)
+        Book { sum: s.sum + m, notes: std.text.repeat("n", (m * 131) % 700) }
+    }?
+}
+
+@derive(std.Json, Eq, Show)
+priv struct Book { priv sum: u64, priv notes: str }
+
+/// One request, with all that comes of it, in one sheaf.
+priv fn request(mut c: Crypt, m: u64) needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+    let sheaf = c.gather()
+    defer c.bind(move sheaf)?
+    let _ = c.send("counter", "letter $m", m)?
+    while wake_counter(mut c)? {}
+    while wake_sum(mut c, "till")? {}
+}
+
+priv fn requests() needs { std.sys.Fs, std.sys.Clock, World } fails { Halt } {
+    let c = Crypt.open("/journal")?
+    defer Crypt.seal(move c)?
+    for m in 1u64..LETTERS + 1 {
+        request(mut c, m)?
+        if World.returned() < m { World.note_returned() }
+    }
+}
+
+/// What the crash left: nothing that `bind` had returned for is gone, and no letter is half there.
+priv fn left_whole(back: u64) -> bool needs { std.sys.Fs } fails { Halt } {
+    let c = Crypt.open("/journal")?
+    defer Crypt.seal(move c)?
+    let counted = match c.look<Book>("counter")? { .Some(b) => b.sum, .None => 0 }
+    let till = c.look<u64>("till")? ?? 0
+    if till < back * (back + 1) / 2 { return false }
+    let waiting: u64 = 0
+    for t in c.tombs()? { if t.name == "till" { waiting = t.waiting } }
+    // One request at a time, so at most one letter is between the two.
+    (counted == till) == (waiting == 0) && waiting <= 1
+}
+
+priv layer Target.Requests: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, World } {
+    fn setup() fails { std.sys.IoError } { World.reset() }
+    fn run() fails { std.sys.IoError } { requests() catch { _ => fail std.sys.io(.Invalid, "/journal") } }
+    fn verify() -> bool fails { std.sys.IoError } {
+        if (try left_whole(World.returned())) != .Ok(true) { return false }
+        if (try requests()).is_err() { return false }
+        (try left_whole(LETTERS)) == .Ok(true)
+    }
+}
+
+test "no sheaf that was bound is lost, and no letter is half there, wherever the power fails (1 of 4)" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Requests } { sheaf_sweep(0)? }
+}
+
+test "no sheaf that was bound is lost, and no letter is half there, wherever the power fails (2 of 4)" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Requests } { sheaf_sweep(1)? }
+}
+
+test "no sheaf that was bound is lost, and no letter is half there, wherever the power fails (3 of 4)" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Requests } { sheaf_sweep(2)? }
+}
+
+test "no sheaf that was bound is lost, and no letter is half there, wherever the power fails (4 of 4)" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Requests } { sheaf_sweep(3)? }
+}
+
+priv fn sheaf_sweep(quarter: u64) needs { std.sim.Disk, std.sim.CutSweepTarget } fails { std.sys.IoError } {
+    let end = deep_sweep(quarter)?
+    assert end.err() == .None
+    assert (end.ok() ?? 0) > 20
+}
+
+/// The exchange of `crypt_tests.blood`, with everything in one sheaf.
+priv fn exchange_together() needs { std.sys.Fs, std.sys.Clock, World } fails { Halt } {
+    let c = Crypt.open("/crypt")?
+    defer Crypt.seal(move c)?
+    let sheaf = c.gather()
+    defer c.bind(move sheaf)?
+    let _ = c.send("teller", "first", 1u64)?
+    let _ = c.send("teller", "second", 2u64)?
+    while wake_teller(mut c, .Once)? {}
+    while wake_sum(mut c, "ledger")? {}
+}
+
+priv layer Target.Together: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, World } {
+    fn setup() fails { std.sys.IoError } { World.reset() }
+    fn run() fails { std.sys.IoError } {
+        exchange_together() catch { _ => fail std.sys.io(.Invalid, "/crypt") }
+        World.note_returned()
+    }
+    fn verify() -> bool fails { std.sys.IoError } { once_holds() }
+}
+
+test "a .Once step in a sheaf is sent at most once, wherever the power fails" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Together } {
+        let sweep = std.sim.sim_fs_cut_sweep()?
+        assert sweep.baseline() && sweep.edges() > 10
+        assert sweep.first_bad() == (0, false)
+        assert sweep.passed()
+    }
+}
+
+/// kv keeps what it hasn't flushed in memory, so the length of the log shows what is out.
+priv fn log_len() -> u64 needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.read(log_path()?)?.len() }
+
+test "a sheaf goes to disk when the outermost one is bound, and then letters go one by one again" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let c = Crypt.open("/journal")?
+        defer Crypt.seal(move c)?
+        let empty = log_len()?
+        {
+            let outer = c.gather()
+            defer c.bind(move outer)?
+            {
+                let inner = c.gather()
+                defer c.bind(move inner)?
+                assert c.send("till", "a", 5u64)? && !c.send("till", "a", 5u64)?
+                assert wake_sum(mut c, "till")?
+                assert c.look<u64>("till")? == .Some(5)
+            }
+            assert log_len()? == empty
+        }
+        let bound = log_len()?
+        assert bound > empty
+        // One without letters costs nothing.
+        let idle = c.gather()
+        c.bind(move idle)?
+        assert log_len()? == bound
+        assert c.send("till", "b", 5u64)?
+        assert log_len()? > bound
+    }
+}
+
+/// Whether a letter whose step does `out` was handled.
+priv fn wake_out(mut c: Crypt, out: () -> bool) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    (try c.wake("a", 0u64) { n, s, m: u64 => let _ = step(mut n.life, "out", .Retry) { => if !out() { fail Halt.Unknown("line") }; true }?; s + m }) == .Ok(true)
+}
+
+test "a step that runs again first puts on disk what its sheaf holds" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let c = Crypt.open("/journal")?
+        defer Crypt.seal(move c)?
+        let _ = c.send("a", "x", 1u64)?
+        // The step starts and fails, so its start is there and needs no writing the next time.
+        assert !wake_out(mut c, { => false })
+        let sheaf = c.gather()
+        defer c.bind(move sheaf)?
+        let _ = c.send("b", "y", 1u64)?
+        let before = log_len()?
+        let during: u64 = 0
+        assert wake_out(mut c, { => during = log_len() catch { std.sys.IoError { .. } => 0 }; true })
+        assert during > before
+    }
+}
+
+test "an offered letter is on disk before its file goes, also in a sheaf" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let c = Crypt.open("/journal")?
+        defer Crypt.seal(move c)?
+        let _ = offer_letter("/journal", "till", "a", 5u64)?
+        let before = log_len()?
+        let sheaf = c.gather()
+        defer c.bind(move sheaf)?
+        assert c.collect()? == 1
+        assert offerings("/journal")?.is_empty() && log_len()? > before
+    }
+}
+
+test "a sheaf larger than one log is whole" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        {
+            let c = Crypt.open("/journal")?
+            defer Crypt.seal(move c)?
+            let first = log_path()?
+            let sheaf = c.gather()
+            defer c.bind(move sheaf)?
+            for i in 0u64..24u64 { let _ = c.send("big", "$i", std.text.repeat("x", 500_000))? }
+            assert log_path()? != first
+        }
+        let c = Crypt.open("/journal")?
+        defer Crypt.seal(move c)?
+        assert c.tombs()?[0].waiting == 24
+    }
+}
+
+test "an encrypted journal keeps a sheaf" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, std.sys.Random.Live } {
+        let key = key_a()?
+        {
+            let c = Crypt.open_sealed("/journal", key)?
+            defer Crypt.seal(move c)?
+            let sheaf = c.gather()
+            defer c.bind(move sheaf)?
+            let _ = c.send("till", "a", 5u64)?
+            assert wake_sum(mut c, "till")?
+        }
+        let c = Crypt.open_sealed("/journal", key)?
+        defer Crypt.seal(move c)?
+        assert c.look<u64>("till")? == .Some(5)
+    }
+}
+
+test "a sheaf that goes on in a new log records its length there" {
+    provide { std.sys.MemFs } {
+        let j = open_journal("/journal")?
+        defer close_journal(move j)?
+        for i in 0u8..20u8 {
+            let batch = kv.WriteBatch.new()
+            batch.put([i], Vec.filled<u8>(500_000, i))
+            write_later(mut j, batch)?
+            assert j.sure.log == log_now(j.db)?.log
+        }
+        settle_journal(mut j)?
+        assert !j.owing
+    }
+}
+
+/// Notes how long the log was at the first sleep.
+priv layer Clock.Looker(): std.sys.Clock needs { std.sys.Clock, std.sys.Fs } {
+    fn sleep(d: std.time.Duration) {
+        std.sys.Clock.sleep(d)
+        let _ = try { if !std.sys.Fs.exists("/journal/seen")? { std.sys.Fs.write("/journal/seen", Vec.filled<u8>(log_len()?, 0))? } }
+    }
+    ..
+}
+
+test "a vigil in a sheaf puts everything on disk before it sleeps" {
+    provide { std.sys.MemFs, std.sys.Clock.Test, Clock.Looker } {
+        let c = Crypt.open("/journal")?
+        defer Crypt.seal(move c)?
+        let empty = log_len()?
+        let sheaf = c.gather()
+        defer c.bind(move sheaf)?
+        let _ = c.send_at("till", "a", std.time.Timestamp { ns: std.sys.Clock.wall().ns + 5_000_000_000 }, 5u64)?
+        c.vigil() { c, name => wake_sum(mut c, name)? }?
+        assert std.sys.Fs.read("/journal/seen")?.len() > empty
+        assert c.look<u64>("till")? == .Some(5)
+    }
+}
+
+priv fn second_there() -> bool needs { std.sys.Fs } fails { Halt } {
+    let c = Crypt.open("/journal")?
+    defer Crypt.seal(move c)?
+    c.fate("two")?.is_some()
+}
+
+/// A process that died between a write and its sync left the end of the log to the system. The next life
+/// finds it there and counts on it, so it has to stay, even if the power fails right after.
+priv layer Target.Reborn: std.sim.CutSweepTarget needs { std.sys.Fs, std.sys.Clock, World } {
+    fn setup() fails { std.sys.IoError } {
+        World.reset()
+        try {
+            let _ = record("one", "x", 1)?
+            let mark = std.sys.Fs.read("/journal/strigoi.tail")?
+            let _ = record("two", "x", 2)?
+            std.sys.Fs.write("/journal/strigoi.tail", mark)?
+        } catch { _ => fail std.sys.io(.Invalid, "/journal") }
+    }
+    fn run() fails { std.sys.IoError } {
+        let log = std.sys.Fs.open(log_path()?, .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move log)
+        let whole = std.sys.Fs.read(log_path()?)?
+        let tail = std.sys.Fs.open("/journal/strigoi.tail", .Read)?
+        defer std.sys.Fs.close_quiet(move tail)
+        let mark = read_mark(tail)? ?? { fail std.sys.io(.Invalid, "/journal") }
+        std.sys.Fs.truncate(log, mark.len)?
+        std.sys.Fs.sync(log, .Stable)?
+        write_whole(log, mark.len, whole[mark.len..])?
+        if second_there() catch { _ => fail std.sys.io(.Invalid, "/journal") } { World.note_returned() }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        match (try second_there()) { .Ok(there) => there || World.returned() == 0, .Err(_) => false }
+    }
+}
+
+test "what a new life finds in the log stays, even if the last one died before its sync" {
+    provide { std.sim.SimDisk, std.sys.SimFs, std.sys.Clock.Test, FakeWorld, Target.Reborn } {
+        let end = deep_sweep(0)?
+        assert end.err() == .None
+        assert (end.ok() ?? 0) > 3
+    }
+}

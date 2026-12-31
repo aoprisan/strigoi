@@ -12,6 +12,10 @@
 // That record costs a second sync, but not every write needs one. A write that stays within one
 // sector is there or it isn't: it can't tear. So the length is synced only before a write that
 // crosses into another sector. After any other, it is written and left to the system to store.
+//
+// Some writes may wait for each other: see `write_later`. They reach the disk with the next write that
+// doesn't, in the order they were made, and until then the mark says nothing of them. So a crash takes
+// away the last of them, or all, and never one from the middle.
 namespace strigoi
 
 priv linear struct Journal {
@@ -21,6 +25,8 @@ priv linear struct Journal {
     priv tail: std.os.Fd
     /// How much of the log the mark on disk is sure to cover.
     priv sure: Mark
+    /// Whether there are writes that may not be on disk yet.
+    priv owing: bool
     /// Set if the journal is encrypted.
     priv seal: Option<Seal>
 }
@@ -31,6 +37,8 @@ priv struct Mark { priv log: str, priv len: u64 }
 
 const TAIL_FILE: str = "strigoi.tail"
 const SECTOR: u64 = 512
+/// Never holds anything: see [[strigoi.settle_journal]].
+const NOTHING: u8 = 0x30
 /// Flush well before kv would do it by itself inside a write, so that no write lands in a log whose
 /// length isn't recorded yet.
 const FLUSH_AT: u64 = 8_388_608
@@ -84,10 +92,12 @@ priv fn raise_journal(dir: str) -> Journal needs { std.sys.Fs } fails { Halt } {
     let log = log_now(db)?
     let mark = read_mark(tail) catch { std.sys.IoError { .. } => fail Halt.Store(.Io) }
     if mark is .Some(m) && m.log == log.log && m.len > log.len { fail Halt.Store(.Corrupt) }
-    // kv may have recovered a write that was synced but not marked. From here on it counts.
+    // kv may have recovered a write that was not marked, and if only the process died, maybe not synced
+    // either. From here on it counts.
+    sync_log(db)?
     write_mark(tail, log)?
     sync_mark(tail)?
-    Journal { db, tail, sure: log, seal: .None }
+    Journal { db, tail, sure: log, owing: false, seal: .None }
 }
 
 priv fn close_journal(move j: Journal) needs { std.sys.Fs } fails { Halt } {
@@ -98,19 +108,37 @@ priv fn close_journal(move j: Journal) needs { std.sys.Fs } fails { Halt } {
     marked?
 }
 
-/// Writes `batch` as a whole. It is on disk when this returns.
-priv fn write_journal(mut j: Journal, batch: kv.WriteBatch) needs { std.sys.Fs } fails { Halt } {
+/// Writes `batch` as a whole. It is on disk when this returns, and so is all that waited.
+priv fn write_journal(mut j: Journal, batch: kv.WriteBatch) needs { std.sys.Fs } fails { Halt } { write_as(mut j, batch, false)? }
+
+/// Writes `batch` as a whole, but not on disk before the next [[strigoi.settle_journal]] or
+/// [[strigoi.write_journal]]. Reads see it at once. So nobody may be told about it, or about anything
+/// that came of it, before then.
+priv fn write_later(mut j: Journal, batch: kv.WriteBatch) needs { std.sys.Fs } fails { Halt } { write_as(mut j, batch, true)? }
+
+/// Puts on disk what waits.
+priv fn settle_journal(mut j: Journal) needs { std.sys.Fs } fails { Halt } {
+    if !j.owing { return }
+    // kv syncs only with a write. This one deletes what was never there.
+    let nothing = kv.WriteBatch.new()
+    nothing.delete([NOTHING])
+    append_journal(mut j, nothing, false)?
+}
+
+priv fn write_as(mut j: Journal, batch: kv.WriteBatch, later: bool) needs { std.sys.Fs } fails { Halt } {
     if j.db.stats().mem_bytes >= FLUSH_AT {
         j.db.flush() catch { e => fail Halt.Store(e) }
         // Only journals from before 0.7.3 have blobs. Without any this returns at once.
         let _ = j.db.blob_gc(MOSTLY_DEAD) catch { e => fail Halt.Store(e) }
         write_mark(j.tail, log_now(j.db)?)?
+        // All that waited is in a table now, and that is on disk.
+        j.owing = false
     }
     if j.seal is .Some(_) {
         let sealed = seal_in(mut j, batch)?
-        append_journal(mut j, sealed)?
+        append_journal(mut j, sealed, later)?
     } else {
-        append_journal(mut j, batch)?
+        append_journal(mut j, batch, later)?
     }
 }
 
@@ -120,13 +148,22 @@ priv fn seal_in(mut j: Journal, batch: kv.WriteBatch) -> kv.WriteBatch fails { H
     seal_batch(mut seal, batch)?
 }
 
-priv fn append_journal(mut j: Journal, batch: kv.WriteBatch) needs { std.sys.Fs } fails { Halt } {
-    let before = log_now(j.db)?
-    if before != j.sure && !fits_sector(before.len, batch.byte_len()) {
-        sync_mark(j.tail)?
-        j.sure = before
+priv fn append_journal(mut j: Journal, batch: kv.WriteBatch, later: bool) needs { std.sys.Fs } fails { Halt } {
+    // Writes that wait go out together, so the first of them sees to the mark for all.
+    if !j.owing {
+        let before = log_now(j.db)?
+        if before != j.sure && (later || !fits_sector(before.len, batch.byte_len())) {
+            sync_mark(j.tail)?
+            j.sure = before
+        }
+    }
+    if later {
+        j.owing = true
+        j.db.write_batch_with(batch, .Async) catch { e => fail Halt.Store(e) }
+        return
     }
     j.db.write_batch(batch) catch { e => fail Halt.Store(e) }
+    j.owing = false
     write_mark(j.tail, log_now(j.db)?)?
 }
 
@@ -181,6 +218,15 @@ priv fn log_now(db: kv.KvDb) -> Mark needs { std.sys.Fs } fails { Halt } {
     let log = std.path.file_name(path) catch { NotFound { .. } => fail Halt.Store(.Io) }
     let stat = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => fail Halt.Store(.Io) }
     Mark { log, len: stat.len }
+}
+
+/// Puts on disk what kv found in the log.
+priv fn sync_log(db: kv.KvDb) needs { std.sys.Fs } fails { Halt } {
+    try {
+        let log = std.sys.Fs.open(db.active_wal_path(), .ReadWrite)?
+        defer std.sys.Fs.close_quiet(move log)
+        std.sys.Fs.sync(log, .Stable)?
+    } catch { std.sys.IoError { .. } => fail Halt.Store(.Io) }
 }
 
 priv fn write_mark(tail: std.os.Fd, mark: Mark) needs { std.sys.Fs } fails { Halt } {

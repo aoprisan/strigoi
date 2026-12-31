@@ -134,7 +134,7 @@ test "a write grows the log by what we reckon with" {
             let before = log_now(j.db)?
             let fits = fits_sector(before.len, batch.byte_len())
             let expected = before.len + batch.byte_len() + FRAME_EXTRA
-            append_journal(mut j, batch)?
+            append_journal(mut j, batch, false)?
             let after = log_now(j.db)?
             assert after.log == before.log && after.len >= expected
             // One write in one sector: that is what `fits` has to mean.

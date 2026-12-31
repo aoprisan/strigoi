@@ -35,7 +35,7 @@ Run it twice: the second run prints the receipt without charging again.
 Add this to `package.blood`, then run `blood pkg lock`:
 
 ```blood
-deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.7.4", path: "lib" }, caps: [.Fs, .Clock, .Random] }]
+deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.8.0", path: "lib" }, caps: [.Fs, .Clock, .Random] }]
 grants: [Grant { source: .Blood, via: ["strigoi", "kv"], caps: [.Fs] }]
 ```
 
@@ -71,6 +71,21 @@ priv fn haunt_house(mut c: strigoi.Crypt) needs { std.sys.Fs, std.sys.Clock, std
 - **A letter is never skipped.** If the handler fails or a step is in doubt, the letter stays and blocks its actor. Fix the cause, use `c.visit(actor)` to `settle` or `clear` its steps, or `c.stake(actor)` to set the letter aside. A staked letter can be put back with `unstake` or destroyed with `burn`.
 
 `c.vigil` runs the whole crypt: it gives everyone with a letter due a turn, sleeps until the next one is due, and returns when no letters are left. An actor that keeps writing to itself with `n.tell_at` keeps the vigil going for good. If one letter fails, the vigil ends with that error; to let the others go on, catch it, `stake` the letter and return true.
+
+By default every letter waits for the disk. If one request makes many letters, let them wait together:
+
+```blood
+priv fn request(mut c: strigoi.Crypt, id: str, m: Order) needs { std.sys.Fs, std.sys.Clock } fails { strigoi.Halt } {
+    let sheaf = c.gather()
+    defer c.bind(move sheaf)?
+    let _ = c.send("orders", id, m)?
+    while c.wake("orders", Book {}) { n, book, m: Order => take(mut n, book, m) }? {}
+}
+```
+
+- **All of it is on disk when `bind` returns, so answer only then.** Before that, a crash may take back what `look` already shows. It takes the last letters and never one from the middle, and each letter still counts as a whole and once.
+- **You can't forget to bind:** a sheaf is linear, so the compiler refuses a path without it.
+- **Steps stay safe.** Before the work of a step in `n.life` runs, everything so far is put on disk. So letters with steps gain little.
 
 One process owns a crypt and wakes one actor at a time. `c.look(actor)` reads a state and `c.tombs()` lists every actor.
 

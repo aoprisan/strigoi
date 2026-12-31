@@ -628,6 +628,8 @@ priv fn Life.begin(mut l: Life, name: str, at: u64) needs { std.sys.Fs, std.sys.
         l.mark(name, "started", start_bytes(at, std.sys.Clock.wall()))?
     } else if !l.dues.is_empty() {
         l.write(mut kv.WriteBatch.new())?
+    } else {
+        settle_journal(mut l.db)?
     }
 }
 

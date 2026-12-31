@@ -5,7 +5,14 @@ namespace strigoi
 /// it was never anywhere but on disk.
 ///
 /// One process owns a crypt, and it wakes one actor at a time.
-pub linear struct Crypt { priv night: Night }
+pub linear struct Crypt {
+    priv night: Night
+    /// How many sheaves are open.
+    priv open: u64
+}
+
+/// Letters that reach the disk together: see [[strigoi.Crypt.gather]]. It has to be bound.
+pub linear struct Sheaf { priv _one: () }
 
 /// What an actor sees while it handles one letter.
 pub linear struct Night {
@@ -73,14 +80,45 @@ pub fn Crypt.open_sealed(dir: str, key: Key) -> Crypt needs { std.sys.Fs, std.sy
 }
 
 priv fn crypt_in(move db: Journal, dir: str) -> Crypt {
-    Crypt { night: Night { life: idle_life(move db, dir), actor: "", out: [], asked_by: .None, closes: .None, asks: [], number: 0, begins: Map.new() } }
+    Crypt { night: Night { life: idle_life(move db, dir), actor: "", out: [], asked_by: .None, closes: .None, asks: [], number: 0, begins: Map.new() }, open: 0 }
 }
 
 /// Closes the crypt. The actors keep.
 pub fn Crypt.seal(move c: Crypt) needs { std.sys.Fs } fails { Halt } {
-    let Crypt { night } = move c
+    let Crypt { night, .. } = move c
     let Night { life, .. } = move night
     Life.rest(move life)?
+}
+
+/// From here to [[strigoi.Crypt.bind]], letters reach the disk together and not one by one, which is much
+/// faster: the disk is waited for once. Use it for one request that makes many letters.
+///
+/// ```blood
+/// let sheaf = c.gather()
+/// defer c.bind(move sheaf)?
+/// let _ = c.send("ana", id, message)?
+/// while c.wake("ana", start, handle)? {}
+/// ```
+///
+/// **Tell nobody what came of it before `bind` has returned.** Until then `send`, `wake` and `listen` may
+/// return before their letter is on disk, and `look` shows what a crash may still take back. If it does,
+/// it takes the last letters and never one from the middle: each is still handled as a whole and once.
+///
+/// The steps of `n.life` are safe: before one runs, everything so far is put on disk. So a sheaf saves
+/// little for letters with steps.
+///
+/// A sheaf inside another one is on disk when the outer one is bound.
+pub fn Crypt.gather(mut c: Crypt) -> Sheaf {
+    c.open += 1
+    Sheaf { _one: () }
+}
+
+/// Puts everything since [[strigoi.Crypt.gather]] on disk. If this fails, nobody can say what is there:
+/// open the crypt again.
+pub fn Crypt.bind(mut c: Crypt, move s: Sheaf) needs { std.sys.Fs } fails { Halt } {
+    let Sheaf { .. } = move s
+    c.open -= 1
+    if c.open == 0 { settle_journal(mut c.night.life.db)? }
 }
 
 /// Puts a letter in `to`'s mailbox, creating the actor if need be. The letter is on disk when this
@@ -451,8 +489,10 @@ pub fn Crypt.bury(mut c: Crypt, run: str) needs { std.sys.Fs } fails { Halt } {
 
 /// Sleeps for at most a minute: until the next letter is due, or for `left` if there is none, but not
 /// past the moment someone leaves a letter. Returns how long that was.
-priv fn Crypt.listen_out(c: Crypt, soonest: Option<u64>, left: i64) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
+priv fn Crypt.listen_out(mut c: Crypt, soonest: Option<u64>, left: i64) -> i64 needs { std.sys.Fs, std.sys.Clock } fails { Halt } {
     let second: i64 = 1_000_000_000
+    // Nothing may wait for as long as this.
+    settle_journal(mut c.night.life.db)?
     // Nobody can have left anything where nobody ever did, unless we are here to wait for that.
     let sharp = left > 0 || offered_ever(c.night.life.dir)?
     let slept: i64 = 0
@@ -620,7 +660,7 @@ priv fn Crypt.read(mut c: Crypt, key: [u8]) -> Option<Vec<u8>> needs { std.sys.F
 }
 
 priv fn Crypt.commit(mut c: Crypt, batch: kv.WriteBatch) needs { std.sys.Fs } fails { Halt } {
-    write_journal(mut c.night.life.db, batch)?
+    if c.open > 0 { write_later(mut c.night.life.db, batch)? } else { write_journal(mut c.night.life.db, batch)? }
 }
 
 // What a letter is. A plain one is only JSON, which never starts with the byte 1.
