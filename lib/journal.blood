@@ -34,6 +34,8 @@ const SECTOR: u64 = 512
 /// Flush well before kv would do it by itself inside a write, so that no write lands in a log whose
 /// length isn't recorded yet.
 const FLUSH_AT: u64 = 8_388_608
+/// Percent of a blob file that nobody needs any more, from which on it is written anew without that.
+const MOSTLY_DEAD: u64 = 50
 /// What kv adds to a batch in its log: a header before it and a checksum after.
 const FRAME_EXTRA: u64 = 40
 
@@ -100,6 +102,8 @@ priv fn close_journal(move j: Journal) needs { std.sys.Fs } fails { Halt } {
 priv fn write_journal(mut j: Journal, batch: kv.WriteBatch) needs { std.sys.Fs } fails { Halt } {
     if j.db.stats().mem_bytes >= FLUSH_AT {
         j.db.flush() catch { e => fail Halt.Store(e) }
+        // Only journals from before 0.7.3 have blobs. Without any this returns at once.
+        let _ = j.db.blob_gc(MOSTLY_DEAD) catch { e => fail Halt.Store(e) }
         write_mark(j.tail, log_now(j.db)?)?
     }
     if j.seal is .Some(_) {
@@ -156,7 +160,9 @@ priv fn scan_journal(j: Journal, prefix: [u8]) -> Vec<kv.Entry> needs { std.sys.
 
 /// `.Stable` puts a write on disk before it returns, which every promise here rests on.
 priv fn open_kv(dir: str) -> kv.KvDb needs { std.sys.Fs } fails { kv.Error } {
-    kv.KvDb.open_with(dir, kv.Config { durability: .Stable })?
+    // No blobs, however large a value is. kv gives the room of old values in its tables back by itself, but that of blobs only when
+    // asked to. An actor's state is replaced with every letter, so with blobs a journal grew with every letter, too.
+    kv.KvDb.open_with(dir, kv.Config { durability: .Stable, blob_threshold: 0 })?
 }
 
 priv fn open_tail(dir: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {

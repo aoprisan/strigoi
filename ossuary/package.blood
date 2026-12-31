@@ -1,6 +1,6 @@
 Package {
     name: "ossuary"
-    version: "0.7.2"
+    version: "0.7.3"
     entry: "ossuary.main"
     caps: [.Fs, .Env, .Stdio, .Clock, .Random]
     deps: [
