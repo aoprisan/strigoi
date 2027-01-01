@@ -35,11 +35,11 @@ Run it twice: the second run prints the receipt without charging again.
 Add this to `package.blood`, then run `blood pkg lock`:
 
 ```blood
-deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.8.0", path: "lib" }, caps: [.Fs, .Clock, .Random] }]
+deps: [Dep { name: "strigoi", source: .Git { url: "https://github.com/aoprisan/strigoi", tag: "v0.8.1", path: "lib" }, caps: [.Fs, .Clock, .Random] }]
 grants: [Grant { source: .Blood, via: ["strigoi", "kv"], caps: [.Fs] }]
 ```
 
-Your package's own `caps` must include those three. `.Random` is only used for [encrypted journals](#encrypted-journals). strigoi needs Blood 0.0.28, which [can't open every older journal](#upgrading).
+Your package's own `caps` must include those three. `.Random` is only used for [encrypted journals](#encrypted-journals). strigoi needs Blood 0.0.30, which [can't open every older journal](#upgrading).
 
 ## Undead actors
 
@@ -408,7 +408,7 @@ A step's own work is yours: if it takes long, give the signs from in there.
 
 ### Upgrading
 
-0.7 needs Blood 0.0.26, 0.0.27 or 0.0.28, and none of them can read the table files (`sst-*.sst`) of earlier ones. A journal gets its first table file after about 8 MB. From 0.0.26 to 0.0.27 and from there to 0.0.28 nothing changes: each opens the journals of the other, also with table files.
+0.7 and 0.8 need Blood 0.0.26, 0.0.27, 0.0.28 or 0.0.30, and none of them can read the table files (`sst-*.sst`) of earlier ones. A journal gets its first table file after about 8 MB. From 0.0.26 to 0.0.27, from there to 0.0.28 and from there to 0.0.30 nothing changes: each opens the journals of the other, also with table files.
 
 - **Until 0.7.3** an actor was slower the more letters had been through its mailbox since `kv` last merged its tables. Nothing has to be converted.
 - **Until 0.7.2** every state or result of 1 KB and more went into a blob file (`blob-*.b2b`), and those never went away. 0.7.3 makes none, and gives back the old ones bit by bit: after every 8 MB written it looks which blob files are at least half dead, once `kv` has merged the tables that pointed to them. What is alive and never written again stays in its blob file. 0.7.2 opens its journals as well.

@@ -1,7 +1,7 @@
 /// Durable execution, embedded: a run that crashes can start again and skip its finished steps.
 Package {
     name: "strigoi"
-    version: "0.8.0"
+    version: "0.8.1"
     // .Clock is for sleep_until and the times in a chronicle: a downloaded package may only name services it is allowed.
     caps: [.Fs, .Clock, .Random]
     deps: [Dep { name: "kv", source: .Blood, caps: [.Fs] }]
