@@ -2,7 +2,7 @@
 namespace sexton
 
 @derive(cli.Command)
-@cli.Command(name: "sexton", version: "0.8.0")
+@cli.Command(name: "sexton", version: "0.8.1")
 priv enum Cli {
     /// List the runs and how far each one got
     Runs {
