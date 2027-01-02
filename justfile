@@ -48,3 +48,4 @@ harrow KILLS="1000":
     blood build harrow.main -o "$out/harrow"
     harrow/harrow.sh "$out/harrow" {{KILLS}}
     harrow/altar.sh "$out/harrow"
+    harrow/famine.sh "$out/harrow"

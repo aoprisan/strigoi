@@ -134,6 +134,24 @@ test "letters come in order, and dated ones wait for their time" {
     }
 }
 
+test "a dated letter waits for all undated ones, even when it is overdue" {
+    provide { std.sys.MemFs, std.sys.Clock.Test } {
+        let c = Crypt.open("/crypt")?
+        defer Crypt.seal(move c)?
+        let _ = c.send_at("scribe", "timer", at(100), "T")?
+        std.sys.Clock.Test.advance(std.time.seconds(1000))
+        // There is always one more, so the timer doesn't get its turn.
+        for n in 0u64..20u64 {
+            let _ = c.send("scribe", "a$n", "a")?
+            let _ = c.send("scribe", "b$n", "b")?
+            assert wake_scribe(mut c)?
+        }
+        assert !(c.look<str>("scribe")? ?? "").contains("T")
+        while wake_scribe(mut c)? {}
+        assert (c.look<str>("scribe")? ?? "").ends_with("T")
+    }
+}
+
 /// Adds the letter's text, but fails on "bad" after a step has run.
 priv fn wake_fussy(mut c: Crypt) -> bool needs { std.sys.Fs, std.sys.Clock, World } fails { Halt, Outage } {
     c.wake("scribe", "") { n, s, m: str =>
