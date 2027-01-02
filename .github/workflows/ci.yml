@@ -25,3 +25,20 @@ jobs:
       - run: just hunt
       - run: just bury-alive
       - run: just harrow
+
+  sanitizers:
+    name: ${{ matrix.sanitizer }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        sanitizer: [asan, tsan]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: anomalyco/blood/.github/actions/setup-blood@c28f09053cb2fdabfd3bd6ee6aa8222ad3614309 # v0.0.30
+      - run: blood pkg fetch
+      - run: sudo apt-get update -q && sudo apt-get install -yq clang-18 libclang-rt-18-dev
+      - run: blood test --${{ matrix.sanitizer }}

@@ -68,6 +68,7 @@ priv fn haunt_house(mut c: strigoi.Crypt) needs { std.sys.Fs, std.sys.Clock, std
 - **The handler itself may run again** after a crash. Do outside work as steps of `n.life`, with the same promises as in a run.
 - **Sending twice is safe.** `c.send(actor, id, message)` ignores an id that this actor has already had, so a sender that isn't sure can repeat itself. Ids are kept until you call `c.forget_ids(older)`, which leaves those of waiting letters alone. `n.tell` needs no id.
 - **Letters come in order**, earliest due first, then as sent. `c.send_at` and `n.tell_at` hold one back until a given time. `c.stirs_at(actor)` says when to wake it next.
+- **A letter without a time goes before every letter with one**, even an overdue one. So a timer, or the silence of [`ask_until`](#séances), comes only once no other letter is waiting. An actor whose mailbox never runs empty, for example because it always writes to itself with `n.tell`, never gets it.
 - **A letter is never skipped.** If the handler fails or a step is in doubt, the letter stays and blocks its actor. Fix the cause, use `c.visit(actor)` to `settle` or `clear` its steps, or `c.stake(actor)` to set the letter aside. A staked letter can be put back with `unstake` or destroyed with `burn`.
 
 `c.vigil` runs the whole crypt: it gives everyone with a letter due a turn, sleeps until the next one is due, and returns when no letters are left. An actor that keeps writing to itself with `n.tell_at` keeps the vigil going for good. If one letter fails, the vigil ends with that error; to let the others go on, catch it, `stake` the letter and return true.
@@ -79,7 +80,7 @@ priv fn request(mut c: strigoi.Crypt, id: str, m: Order) needs { std.sys.Fs, std
     let sheaf = c.gather()
     defer c.bind(move sheaf)?
     let _ = c.send("orders", id, m)?
-    while c.wake("orders", Book {}) { n, book, m: Order => take(mut n, book, m) }? {}
+    while (c.wake("orders", Book {}) { n, book, m: Order => take(mut n, book, m) }?) {}
 }
 ```
 
@@ -327,7 +328,7 @@ These hold as long as the disk keeps what it reported as synced:
 - **A failure proves nothing.** If a step's work fails, the step stays started: a timeout doesn't show that nothing happened. The next life treats it like a crash.
 - **`sleep_until` waits for the first deadline it recorded.** A restart waits only for the time left.
 
-The tests cut the power before and after every disk write, in 16 variants each, and check these promises after a restart. One goes through 200 variants per write, enough to tear the log and lose the record of its length in the same crash.
+The tests cut the power before and after every disk write, in 16 variants each, and check these promises after a restart. One goes through 200 variants per write, enough to tear the log and lose the record of its length in the same crash. `just harrow` also lets a real disk run full in the middle of a letter, over and over, and counts the letters afterwards. A limit on the size of files stands in for the full disk.
 
 ## When a run halts
 
@@ -343,7 +344,7 @@ The tests cut the power before and after every disk write, in 16 variants each, 
 | `Awaiting(step)` | An omen has no answer yet | `answer` it, then start again |
 | `Abandoned(step)` | The run was given up with `unwind`, so it starts no new steps | Nothing, if it is all undone. Otherwise make sure the code gets back to `unwind` |
 | `Spent(step)` | `haunt` has used up its tries | Fix the cause, then `clear` or `settle` the step, or allow more tries |
-| `Store(error)` | The journal failed; `.Locked` means another process has it open | Fix the cause and start again |
+| `Store(error)` | The journal failed; `.Locked` means another process has it open. After a failed write, such as on a full disk, every further one halts as `Store(.Poisoned)`, and trying again in the same process doesn't help | Fix the cause, such as making room, then open the journal anew or start again |
 
 Tools for the person sorting it out:
 
